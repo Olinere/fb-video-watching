@@ -131,6 +131,8 @@ def is_potential_video_url(url: str) -> bool:
         "/clip/", "/clips/", "/embed/", "/tv/", "/media/",
         "/play/", "/stream/", "/v/", "/hentai/", "/movie/",
         "/phim/", "/episode/", "/anime/", "/vod/", "/film/", "/detail/",
+        "/xem/", "/xem-phim/", "/xem-video/", "/series/", "/drama/",
+        "/donghua/", "/hoat-hinh/",
     )
     if any(kw in path for kw in video_path_keywords):
         return True
@@ -151,7 +153,14 @@ def is_potential_video_url(url: str) -> bool:
 
 
 def is_collection_url(url: str) -> bool:
-    """Cheap, side-effect-free check used before scheduling collection listing."""
+    """Cheap, side-effect-free check used before scheduling collection listing.
+
+    Single video links that happen to carry '?list=...' or '&list=...' (e.g.
+    youtube.com/watch?v=ABC&list=PL..., youtu.be/ABC?list=PL...,
+    youtube.com/shorts/ABC?list=..., youtube.com/live/ABC?list=...) are treated
+    as single videos here so normal playback plays that episode without
+    auto-expanding the whole playlist.
+    """
     if not isinstance(url, str):
         return False
     try:
@@ -159,7 +168,15 @@ def is_collection_url(url: str) -> bool:
     except Exception:
         return False
     query = urllib.parse.parse_qs(parsed.query)
+    if query.get("v"):
+        return False
+    netloc = (parsed.netloc or "").lower()
     path = parsed.path.lower()
+    path_parts = [p for p in path.split("/") if p]
+    if "youtu.be" in netloc and path_parts and path_parts[0] != "playlist":
+        return False
+    if "youtube.com" in netloc and len(path_parts) >= 2 and path_parts[0] in ("shorts", "live", "embed", "v"):
+        return False
     return bool(query.get("list") or "/playlist/" in path or "/album/" in path)
 
 
@@ -181,6 +198,7 @@ def resolve_facebook_url(
     max_height: int = MAX_VIDEO_HEIGHT,
     timeout: int = RESOLVE_TIMEOUT,
     retries: int = RESOLVE_RETRIES,
+    user_agent: Optional[str] = None,
 ) -> ResolvedVideo:
     """
     Resolve video URL into a direct playable stream URL.
@@ -206,6 +224,15 @@ def resolve_facebook_url(
     cleaned_url = validate_facebook_url(url)
     extractor = get_extractor(cleaned_url)
     try:
+        if isinstance(extractor, GenericWebExtractor):
+            return extractor.extract(
+                cleaned_url,
+                cookie_file=cookie_file,
+                max_height=max_height,
+                timeout=timeout,
+                retries=retries,
+                user_agent=user_agent,
+            )
         return extractor.extract(
             cleaned_url,
             cookie_file=cookie_file,
@@ -227,6 +254,7 @@ def resolve_facebook_url(
                     max_height=max_height,
                     timeout=timeout,
                     retries=retries,
+                    user_agent=user_agent,
                 )
             except Exception as web_ex:
                 logger.debug("GenericWebExtractor fallback also failed: %s", web_ex)
@@ -237,6 +265,8 @@ def resolve_facebook_url(
         # Case B: GenericWebExtractor failed to extract media on page
         # -> Fall back to GenericExtractor (yt-dlp) as safety net!
         elif isinstance(extractor, GenericWebExtractor):
+            if isinstance(ex, ResolverError) and not isinstance(ex, VideoNotFoundError):
+                raise
             logger.info("GenericWebExtractor failed (%s), attempting GenericExtractor (yt-dlp) fallback for %s", ex, cleaned_url)
             try:
                 generic_extractor = GenericExtractor()

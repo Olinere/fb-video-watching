@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hướng dẫn Đồng bộ Tiến độ YouTube 2 chiều - FB Video Watcher</title>
+    <style>
+        :root {
+            --bg: #0f172a;
+            --surface: #1e293b;
+            --surface-card: #24344d;
+            --surface-hover: #334155;
+            --primary: #38bdf8;
+            --primary-gradient: linear-gradient(135deg, #38bdf8 0%, #818cf8 100%);
+            --accent: #0284c7;
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+            --text-dim: #64748b;
+            --border: #334155;
+            --success: #34d399;
+            --warning: #fbbf24;
+            --danger: #f87171;
+            --radius-lg: 16px;
+            --radius-md: 10px;
+            --radius-sm: 6px;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg);
+            color: var(--text-main);
+            line-height: 1.6;
+            padding: 2rem 1rem;
+        }
+
+        .container {
+            max-width: 880px;
+            margin: 0 auto;
+        }
+
+        header {
+            text-align: center;
+            margin-bottom: 2.5rem;
+            padding-bottom: 2rem;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .badge-app {
+            display: inline-block;
+            background: rgba(56, 189, 248, 0.12);
+            color: var(--primary);
+            border: 1px solid rgba(56, 189, 248, 0.3);
+            font-size: 0.85rem;
+            font-weight: 600;
+            padding: 4px 14px;
+            border-radius: 9999px;
+            margin-bottom: 1rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        h1 {
+            font-size: 2.1rem;
+            font-weight: 700;
+            background: var(--primary-gradient);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 0.8rem;
+        }
+
+        .subtitle {
+            color: var(--text-muted);
+            font-size: 1.02rem;
+            max-width: 680px;
+            margin: 0 auto;
+        }
+
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-lg);
+            padding: 1.8rem;
+            margin-bottom: 1.8rem;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+        }
+
+        .card-header {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 1.2rem;
+        }
+
+        .card-icon {
+            font-size: 1.45rem;
+            background: rgba(56, 189, 248, 0.15);
+            width: 44px;
+            height: 44px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: var(--radius-md);
+            color: var(--primary);
+            flex-shrink: 0;
+        }
+
+        h2 {
+            font-size: 1.3rem;
+            color: var(--text-main);
+            font-weight: 600;
+        }
+
+        p {
+            color: var(--text-muted);
+            margin-bottom: 0.9rem;
+            font-size: 0.96rem;
+        }
+
+        code {
+            background: rgba(15, 23, 42, 0.7);
+            border: 1px solid var(--border);
+            color: #7dd3fc;
+            padding: 2px 6px;
+            border-radius: 5px;
+            font-family: Consolas, 'Cascadia Code', monospace;
+            font-size: 0.9em;
+        }
+
+        .alert-box {
+            border-radius: var(--radius-md);
+            padding: 1rem 1.2rem;
+            margin: 1.1rem 0;
+            display: flex;
+            gap: 14px;
+            align-items: flex-start;
+        }
+
+        .alert-warning {
+            background: rgba(251, 191, 36, 0.1);
+            border: 1px solid rgba(251, 191, 36, 0.3);
+            color: #fef08a;
+        }
+
+        .alert-info {
+            background: rgba(56, 189, 248, 0.1);
+            border: 1px solid rgba(56, 189, 248, 0.3);
+            color: #bae6fd;
+        }
+
+        .alert-success {
+            background: rgba(52, 211, 153, 0.1);
+            border: 1px solid rgba(52, 211, 153, 0.3);
+            color: #a7f3d0;
+        }
+
+        .alert-icon {
+            font-size: 1.3rem;
+            flex-shrink: 0;
+            line-height: 1.2;
+        }
+
+        .grid-two {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            gap: 1rem;
+            margin-top: 1rem;
+        }
+
+        .feature-box {
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            padding: 1.15rem;
+        }
+
+        .feature-title {
+            font-weight: 600;
+            color: var(--text-main);
+            font-size: 0.98rem;
+            margin-bottom: 0.45rem;
+        }
+
+        .feature-desc {
+            font-size: 0.88rem;
+            color: var(--text-muted);
+            margin-bottom: 0;
+        }
+
+        .steps-list {
+            list-style: none;
+            counter-reset: step-counter;
+            margin-top: 1.1rem;
+        }
+
+        .step-item {
+            position: relative;
+            padding-left: 54px;
+            margin-bottom: 1.4rem;
+        }
+
+        .step-item::before {
+            counter-increment: step-counter;
+            content: counter(step-counter);
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 36px;
+            height: 36px;
+            background: var(--surface-card);
+            border: 2px solid var(--primary);
+            color: var(--primary);
+            font-weight: 700;
+            font-size: 1rem;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .step-title {
+            font-size: 1.03rem;
+            font-weight: 600;
+            color: var(--text-main);
+            margin-bottom: 0.25rem;
+        }
+
+        .extension-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: var(--surface-card);
+            border: 1px solid var(--border);
+            padding: 8px 16px;
+            border-radius: var(--radius-md);
+            color: var(--text-main);
+            text-decoration: none;
+            font-weight: 500;
+            font-size: 0.92rem;
+            transition: all 0.2s ease;
+            margin: 0.3rem 0.4rem 0.5rem 0;
+        }
+
+        .extension-badge:hover {
+            border-color: var(--primary);
+            background: var(--surface-hover);
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 0.8rem;
+            font-size: 0.9rem;
+        }
+
+        th, td {
+            text-align: left;
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+            vertical-align: top;
+        }
+
+        th {
+            color: var(--primary);
+            background: rgba(15, 23, 42, 0.45);
+            font-weight: 600;
+        }
+
+        td {
+            color: var(--text-muted);
+        }
+
+        .pill {
+            display: inline-block;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 0.8rem;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .pill-ok { background: rgba(52, 211, 153, 0.16); color: #34d399; }
+        .pill-warn { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
+        .pill-err { background: rgba(248, 113, 113, 0.16); color: #f87171; }
+
+        footer {
+            text-align: center;
+            padding-top: 1.6rem;
+            border-top: 1px solid var(--border);
+            color: var(--text-dim);
+            font-size: 0.86rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="badge-app">FB Video Watcher &bull; Đồng bộ YouTube 2 chiều</div>
+            <h1>Hướng dẫn Đồng bộ Tiến độ Xem YouTube</h1>
+            <p class="subtitle">
+                Xem video YouTube siêu nhẹ trên FB Video Watcher (~40–65 MB RAM) mà vẫn giữ nguyên thanh đỏ xem dở và lịch sử đồng bộ trên điện thoại / web YouTube &mdash; không cần mở trình duyệt chạy kèm.
+            </p>
+        </header>
+
+        <!-- Section 1: Cơ chế hoạt động -->
+        <section class="card">
+            <div class="card-header">
+                <div class="card-icon">🔄</div>
+                <h2>1. Đồng bộ 2 chiều (App &harr; YouTube) hoạt động thế nào?</h2>
+            </div>
+            <p>
+                Tính năng mặc định <strong>TẮT</strong> (bạn tự bật trong <strong>Cài đặt &rarr; Chung</strong>). Khi bật, toàn bộ cơ chế chạy 100% bằng thư viện chuẩn Python, tiêu thụ <strong>&lt; 8 KB RAM</strong> và hoàn toàn không gửi request định kỳ trong lúc bạn đang xem mượt.
+            </p>
+
+            <div class="grid-two">
+                <div class="feature-box">
+                    <div class="feature-title">⬆️ Chiều đi (App &rarr; YouTube) &mdash; 100% Theo sự kiện</div>
+                    <p class="feature-desc">
+                        <strong>0 heartbeat định kỳ</strong> khi đang xem. App chỉ gửi mốc xem lên YouTube đúng lúc:
+                        <strong>Tạm dừng (Pause)</strong>, <strong>Đóng ứng dụng</strong> (không làm treo cửa sổ),
+                        <strong>Lỗi mạng / Đơ luồng</strong> (tự lưu hàng chờ đẩy bù khi có mạng lại),
+                        <strong>Chuyển video khác</strong>, hoặc <strong>Xem hết video</strong>.
+                    </p>
+                </div>
+                <div class="feature-box">
+                    <div class="feature-title">⬇️ Chiều về (YouTube &rarr; App) &mdash; 1 lần khi mở video</div>
+                    <p class="feature-desc">
+                        Tự nhận diện mốc <code>&amp;t=Xs</code> trên link dán vào (kể cả <code>&amp;t=0s</code> để phát từ đầu).
+                        Nếu dán link sạch không có <code>&amp;t=</code>, app tự tra mốc xem dở từ lịch sử YouTube (cache 5 phút, tối đa 50 mục) và chọn mốc mới hơn so với dữ liệu máy.
+                    </p>
+                </div>
+            </div>
+
+            <div class="alert-box alert-info">
+                <div class="alert-icon">⚡</div>
+                <div>
+                    <strong>Ngưỡng chống rác lịch sử tự động:</strong> App tự bỏ qua đồng bộ với <strong>Livestream</strong>, video ngắn <strong>&lt; 30 giây</strong>, và lượt xem thực tế <strong>&lt; 10 giây</strong>. Video đã xem &ge; 95% trên YouTube sẽ tự bắt đầu lại từ 0:00 khi bạn mở xem lại.
+                </div>
+            </div>
+        </section>
+
+        <!-- Section 2: 4 bước xuất cookie sống bền lâu -->
+        <section class="card">
+            <div class="card-header">
+                <div class="card-icon">🍪</div>
+                <h2>2. Cách xuất cookies.txt cho YouTube sống bền nhiều tháng (Quan trọng!)</h2>
+            </div>
+
+            <div class="alert-box alert-warning">
+                <div class="alert-icon">⚠️</div>
+                <div>
+                    <strong>Vì sao cookie xuất từ tab thường hay bị chết sau 10&ndash;20 phút?</strong><br>
+                    Trình duyệt thường đang mở sẽ liên tục gọi cơ chế xoay vòng cookie (<code>__Secure-1PSIDTS</code>) của Google. Khi trình duyệt xoay sang khóa mới, Google lập tức <strong>thu hồi phiên cookie cũ</strong> trong file bạn vừa xuất.<br>
+                    <strong>Giải pháp chuẩn:</strong> Xuất cookie từ một <strong>cửa sổ Ẩn danh riêng biệt</strong> rồi đóng ngay cửa sổ đó (<em>không bấm Đăng xuất</em>) để không có trình duyệt nào đụng vào phiên đó nữa.
+                </div>
+            </div>
+
+            <div style="margin: 0.8rem 0 1rem 0;">
+                <a href="https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc" target="_blank" class="extension-badge">
+                    🌐 Cài Get cookies.txt LOCALLY (Chrome / Edge / Brave / Cốc Cốc)
+                </a>
+                <a href="https://addons.mozilla.org/en-US/firefox/addon/cookies-txt/" target="_blank" class="extension-badge">
+                    🦊 Cài cookies.txt (Mozilla Firefox)
+                </a>
+            </div>
+
+            <ol class="steps-list">
+                <li class="step-item">
+                    <div class="step-title">Bật quyền chạy trong chế độ Ẩn danh cho tiện ích</div>
+                    <p>Mở trang quản lý tiện ích của trình duyệt (<code>chrome://extensions</code> hoặc <code>edge://extensions</code>) &rarr; chọn <strong>Chi tiết (Details)</strong> ở <em>Get cookies.txt LOCALLY</em> &rarr; bật <strong>"Cho phép ở chế độ ẩn danh" (Allow in Incognito)</strong>.</p>
+                </li>
+                <li class="step-item">
+                    <div class="step-title">Mở cửa sổ Ẩn danh &amp; đăng nhập đúng kênh YouTube</div>
+                    <p>Nhấn <code>Ctrl + Shift + N</code> mở cửa sổ Ẩn danh mới &rarr; đăng nhập tài khoản Google / YouTube của bạn. Nếu dùng nhiều kênh (Brand Account), nhớ chuyển sang <strong>đúng kênh YouTube</strong> bạn muốn đồng bộ lịch sử.</p>
+                </li>
+                <li class="step-item">
+                    <div class="step-title">Mở trang tĩnh <code>youtube.com/robots.txt</code> và bấm Export</div>
+                    <p>Trên chính tab Ẩn danh đó, gõ địa chỉ <code>https://www.youtube.com/robots.txt</code> (trang tĩnh không kích hoạt xoay vòng cookie) &rarr; nhấp biểu tượng <strong>Get cookies.txt LOCALLY</strong> &rarr; nhấn <strong>Export</strong> để lưu file (ví dụ <code>youtube_cookies.txt</code>).</p>
+                </li>
+                <li class="step-item">
+                    <div class="step-title">Đóng ngay cửa sổ Ẩn danh (KHÔNG bấm Đăng xuất)</div>
+                    <p>Tắt toàn bộ cửa sổ Ẩn danh vừa mở. Từ lúc này phiên cookie trong file hoàn toàn độc lập với trình duyệt chính của bạn và có thể dùng ổn định nhiều tuần tới nhiều tháng.</p>
+                </li>
+            </ol>
+
+            <div class="alert-box alert-success">
+                <div class="alert-icon">✅</div>
+                <div>
+                    <strong>Tự động giữ sống phiên trong App:</strong> FB Video Watcher chỉ đọc <code>cookies.txt</code> gốc (tuyệt đối không sửa đè file gốc) và tự lưu các token xoay vòng mới do YouTube cấp riêng tại <code>yt_cookie_overlay.json</code> để kéo dài tuổi thọ phiên.
+                </div>
+            </div>
+        </section>
+
+        <!-- Section 3: Đọc kết quả nút Kiểm tra -->
+        <section class="card">
+            <div class="card-header">
+                <div class="card-icon">🔍</div>
+                <h2>3. Giải thích kết quả nút "🔍 Kiểm tra" trong Cài đặt</h2>
+            </div>
+            <p>
+                Sau khi chọn file ở mục <strong>File cookies</strong> và tick bật <strong>Đồng bộ tiến độ xem YouTube 2 chiều</strong>, bấm <strong>🔍 Kiểm tra</strong> để kiểm chứng thực tế (an toàn 100%, không tạo video rác trong lịch sử xem của bạn):
+            </p>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th style="width: 30%;">Trạng thái hiển thị</th>
+                        <th>Ý nghĩa &amp; cách xử lý</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><span class="pill pill-ok">Sẵn sàng đồng bộ 2 chiều</span></td>
+                        <td>Cả chiều gửi tiến độ lên YouTube lẫn chiều đọc mốc xem dở từ lịch sử YouTube đều hoạt động tốt. Nhấn <strong>Lưu cấu hình</strong> để bắt đầu sử dụng.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="pill pill-warn">Chỉ 1 chiều (App &rarr; YouTube)</span></td>
+                        <td>App gửi được mốc xem lên YouTube nhưng tạm chưa đọc được danh sách lịch sử <code>FEhistory</code>. Nếu bạn dùng Brand Account / nhiều kênh, hãy chắc chắn đã chọn đúng kênh trước khi xuất cookie.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="pill pill-warn">Chỉ 1 chiều (YouTube &rarr; App)</span></td>
+                        <td>Cookie đăng nhập hợp lệ và đọc được lịch sử YouTube, nhưng YouTube tạm thời không trả về đường dẫn ghi nhận tiến trình cho video thử nghiệm.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="pill pill-warn">Lịch sử YouTube đang tạm dừng</span></td>
+                        <td>Tài khoản Google của bạn đang bật chế độ <em>Tạm dừng lịch sử xem YouTube</em>. Hãy bật lại Lịch sử xem trong cài đặt Google/YouTube để đồng bộ 2 chiều.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="pill pill-err">Phiên đã bị thu hồi (xoay vòng)</span></td>
+                        <td>File <code>cookies.txt</code> được xuất từ tab thường và đã bị trình duyệt xoay vòng/hủy phiên. Hãy xuất lại theo 4 bước <strong>Ẩn danh + robots.txt</strong> ở Mục 2.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="pill pill-err">Chưa chọn / thiếu cookie</span></td>
+                        <td>Chưa trỏ tới file <code>cookies.txt</code> hợp lệ ở mục <em>Video riêng tư &amp; Cookies</em> hoặc file không chứa cookie đăng nhập YouTube (<code>SAPISID</code>).</td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+
+        <!-- Section 4: Quyền riêng tư & Tiện ích -->
+        <section class="card">
+            <div class="card-header">
+                <div class="card-icon">🛡️</div>
+                <h2>4. Quyền riêng tư (Privacy Mode) &amp; Tiện ích mốc thời gian &amp;t=</h2>
+            </div>
+            <div class="grid-two">
+                <div class="feature-box">
+                    <div class="feature-title">🔒 Tôn trọng tuyệt đối Privacy Mode</div>
+                    <p class="feature-desc">
+                        Khi bật <strong>Chế độ Riêng tư (Privacy Mode)</strong> &mdash; kể cả bật giữa lúc đang xem &mdash; app lập tức dừng mọi đồng bộ, xóa phiên đang nhớ trong RAM, xóa cache lịch sử, xóa <code>yt_cookie_overlay.json</code> và gỡ video đang phát khỏi hàng chờ đồng bộ.
+                    </p>
+                </div>
+                <div class="feature-box">
+                    <div class="feature-title">🔗 Chia sẻ &amp; mở nhanh tại đúng mốc đang xem</div>
+                    <p class="feature-desc">
+                        Nhấn phím tắt <code>Ctrl + Shift + C</code> (hoặc nhấp chuột phải lên video) để <strong>Sao chép link tại mốc hiện tại (<code>&amp;t=Xs</code>)</strong> hoặc <strong>Mở trên trình duyệt tại mốc này</strong> bất cứ lúc nào.
+                    </p>
+                </div>
+            </div>
+        </section>
+
+        <footer>
+            <p>FB Video Watcher &bull; Đồng bộ YouTube Event-Driven &bull; Nhẹ, Riêng tư &amp; Không chạy trình duyệt ngầm</p>
+        </footer>
+    </div>
+</body>
+</html>

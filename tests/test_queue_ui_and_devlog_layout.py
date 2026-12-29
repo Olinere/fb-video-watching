@@ -211,7 +211,8 @@ class TestQueueUiAndDevlogLayout(unittest.TestCase):
 
         # URL bar contains core controls on a single row
         self.assertEqual(self.gui.btn_play.winfo_manager(), "pack")
-        self.assertEqual(self.gui.btn_paste_play.winfo_manager(), "pack")
+        self.assertEqual(self.gui.btn_youtube_history.winfo_manager(), "pack")
+        self.assertIn("Xem YTB", str(self.gui.btn_youtube_history.cget("text")))
         self.assertEqual(self.gui.btn_add_queue.winfo_manager(), "pack")
         self.assertEqual(self.gui.btn_toggle_queue.winfo_manager(), "pack")
         self.assertEqual(self.gui.btn_download.winfo_manager(), "pack")

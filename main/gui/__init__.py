@@ -17,6 +17,12 @@ from main.gui.components import (
     SkeletonOverlay,
 )
 from main.gui.menu_bar import ThemedMenuBar
+from main.gui.style_renderer import (
+    BaseStyleRenderer,
+    ClassicStyleRenderer,
+    GlassStyleRenderer,
+    create_style_renderer,
+)
 from main.gui.settings_dialog import SettingsDialog
 from main.gui.main_window import MainWindow
 

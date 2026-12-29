@@ -507,6 +507,105 @@ class TestTelegramStreamingRangeAlignment(unittest.TestCase):
                                 gen.close()
 
 
+    def test_stream_range_large_file_moov_seek_never_crosses_1mb_boundary(self):
+        """Non-faststart MP4 moov seek (>3.6GB unaligned offset) stays aligned to chunk_size and 1MB MTProto parts."""
+        from unittest.mock import AsyncMock
+        from telethon.tl.functions.upload import GetFileRequest
+
+        tg_mgr = TelegramManager.get_instance()
+        account = TelegramAccount(session_file="test_moov.session", label="Test", active=True)
+
+        file_size = 3697158068
+        start_byte = 3685938085  # Non-faststart moov offset (not aligned to 512KB or 1MB)
+        end_byte = start_byte + 2 * 1024 * 1024 + 12345  # > 1MB so multi-sender path is exercised
+        expected_len = end_byte - start_byte + 1
+
+        doc = MagicMock(document=None, size=file_size, dc_id=1)
+        media_info = {
+            "media": doc,
+            "file_size": file_size,
+            "mime_type": "video/mp4",
+            "account": account,
+        }
+
+        mock_client = MagicMock()
+        mock_client.is_connected.return_value = True
+        mock_client.session.dc_id = 1
+        mock_client.session.auth_key = b"fake_auth_key"
+        mock_client._log = MagicMock()
+        mock_client._proxy = None
+        mock_client.loop = tg_mgr._loop
+
+        requests_seen = []
+
+        async def fake_call(sender, request):
+            if isinstance(request, GetFileRequest):
+                requests_seen.append((request.offset, request.limit))
+                # Produce deterministic bytes keyed by absolute offset mod 251
+                rem = min(request.limit, file_size - request.offset)
+                payload = bytes(((request.offset + i) % 251) for i in range(max(0, rem)))
+                return MagicMock(bytes=payload)
+            return MagicMock()
+
+        mock_client._call = fake_call
+        mock_client._get_dc = AsyncMock(return_value=MagicMock(ip_address="127.0.0.1", port=443, id=1))
+
+        with patch.object(tg_mgr, "get_media_info", return_value=media_info):
+            with patch.object(tg_mgr, "_get_or_create_client", return_value=mock_client):
+                with patch("telethon.utils.get_input_location", return_value=(1, MagicMock())):
+                    with patch("telethon.network.MTProtoSender.connect", new_callable=AsyncMock):
+                        with patch("telethon.network.MTProtoSender.disconnect", new_callable=AsyncMock):
+                            with patch("telethon.network.MTProtoSender.send", new_callable=AsyncMock):
+                                data = b"".join(tg_mgr.stream_media_range(
+                                    "jjfunhk", 3240,
+                                    start_byte=start_byte, end_byte=end_byte,
+                                    account=account,
+                                ))
+
+        self.assertEqual(len(data), expected_len)
+        self.assertGreater(len(requests_seen), 2)
+        for off, lim in requests_seen:
+            self.assertEqual(off % lim, 0, f"offset {off} must be divisible by limit {lim}")
+            self.assertEqual(
+                off // 1048576,
+                (off + lim - 1) // 1048576,
+                f"GetFileRequest [{off}, {off + lim - 1}] crossed 1MB MTProto boundary!",
+            )
+        # Verify exact byte slice accuracy after lead_skip + trailing trim
+        expected_head = bytes(((start_byte + i) % 251) for i in range(64))
+        expected_tail = bytes(((end_byte - 63 + i) % 251) for i in range(64))
+        self.assertEqual(data[:64], expected_head)
+        self.assertEqual(data[-64:], expected_tail)
+
+    def test_build_init_request_does_not_mutate_client_init_request(self):
+        """_build_init_request preserves client._init_request.query without in-place mutation."""
+        from telethon.tl.functions import InitConnectionRequest, InvokeWithLayerRequest
+        from telethon.tl.functions.auth import ImportAuthorizationRequest
+        from telethon.tl.functions.help import GetConfigRequest
+        from main.telegram_manager import _build_init_request
+
+        orig_query = GetConfigRequest()
+        base_init = InitConnectionRequest(
+            api_id=12345,
+            device_model="PC",
+            system_version="Windows",
+            app_version="1.0",
+            system_lang_code="en",
+            lang_pack="",
+            lang_code="en",
+            query=orig_query,
+        )
+        fake_client = MagicMock()
+        fake_client._init_request = base_init
+
+        import_query = ImportAuthorizationRequest(id=1, bytes=b"abc")
+        wrapped = _build_init_request(fake_client, import_query)
+
+        self.assertIsInstance(wrapped, InvokeWithLayerRequest)
+        self.assertIs(wrapped.query.query, import_query)
+        self.assertIs(fake_client._init_request.query, orig_query)
+
+
 if __name__ == "__main__":
     unittest.main()
 

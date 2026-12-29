@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(64--bit)-0078D6?logo=windows)](https://github.com/Olinere/fb-video-watching/releases)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python)](https://www.python.org/)
 [![Tests](https://img.shields.io/badge/Tests-413%20Passed-brightgreen)](tests/)
 [![RAM Usage](https://img.shields.io/badge/Memory-~40MB%20RAM-success)](#-tại-sao-ứng-dụng-làm-được-như-vậy-deep-technical-explanation)
 
@@ -151,7 +151,7 @@ Người dùng thông thường **không cần cài đặt Python** hay gõ bấ
 git clone https://github.com/Olinere/fb-video-watching.git
 cd fb-video-watching
 
-# 2. Khởi tạo và kích hoạt môi trường ảo Python 3.10+
+# 2. Khởi tạo và kích hoạt môi trường ảo Python 3.11+ (khuyến nghị 3.13)
 python -m venv .fbwenv
 .\.fbwenv\Scripts\activate
 

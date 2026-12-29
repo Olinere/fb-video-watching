@@ -14,9 +14,15 @@ import base64
 import collections
 import gc
 import html
+import http.client
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import socket
+import ssl
+import tempfile
 import time
 from typing import Optional, Tuple, List, Dict, Any, Set
 import urllib.parse
@@ -26,6 +32,7 @@ from main.constants import FAKE_USER_AGENT
 from main.extractors.base import (
     BaseExtractor,
     ResolvedVideo,
+    ResolverError,
     VideoNotFoundError,
     _SSL_CTX,
 )
@@ -40,6 +47,164 @@ PACKER_PATTERN = re.compile(
 
 # Base-62 alphabet for Packer decoder
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def _read_cookies_from_file(cookie_file: Optional[str], target_domain: str = "") -> str:
+    """Read Netscape cookie file and return a semicolon-delimited Cookie header string."""
+    if not cookie_file or not os.path.isfile(cookie_file):
+        return ""
+    cookies = []
+    try:
+        with open(cookie_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 7:
+                    domain, _, _, _, _, name, val = parts[:7]
+                    if not target_domain or domain in target_domain or target_domain in domain:
+                        cookies.append(f"{name}={val}")
+        return "; ".join(cookies)
+    except Exception:
+        return ""
+
+
+def _clean_old_temp_hls_files(temp_dir: Path, max_age_seconds: int = 3600) -> None:
+    """Safely sweep temporary HLS playlist files older than 1 hour without blocking."""
+    try:
+        now = time.time()
+        for f in temp_dir.glob("fbw_*.m3u8"):
+            try:
+                if now - f.stat().st_mtime > max_age_seconds:
+                    f.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _request_ipv4(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 6.0,
+    data: Optional[bytes] = None,
+    method: Optional[str] = None,
+) -> Tuple[int, bytes, Dict[str, str]]:
+    """
+    Execute an HTTP/HTTPS request strictly binding socket connection to IPv4 (socket.AF_INET).
+    Prevents Dual-Stack IPv6 mismatch when authenticating with CDNs that validate client IP.
+    """
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return 0, b"", {}
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += f"?{parsed.query}"
+
+    req_headers = {
+        "User-Agent": FAKE_USER_AGENT,
+        "Accept": "*/*",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    req_method = method or ("POST" if data else "GET")
+
+    addr_info = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    if not addr_info:
+        raise OSError(f"Could not resolve IPv4 for {host}")
+
+    # Deduplicate resolved IPv4 addresses and fail over up to 2 edge IPs on connect/TLS timeout
+    candidate_ips = []
+    for ai in addr_info:
+        ip = ai[4][0]
+        if ip not in candidate_ips:
+            candidate_ips.append(ip)
+        if len(candidate_ips) >= 2:
+            break
+
+    last_exc = None
+    for target_ip in candidate_ips:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        conn = None
+        try:
+            sock.settimeout(timeout)
+            sock.connect((target_ip, port))
+
+            if parsed.scheme == "https":
+                sock = _SSL_CTX.wrap_socket(sock, server_hostname=host)
+
+            conn = http.client.HTTPSConnection(host, port=port) if parsed.scheme == "https" else http.client.HTTPConnection(host, port=port)
+            conn.sock = sock
+
+            conn.request(req_method, path, body=data, headers=req_headers)
+            resp = conn.getresponse()
+            resp_status = resp.status
+            resp_body = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp_status, resp_body, resp_headers
+        except (TimeoutError, socket.timeout, OSError) as exc:
+            last_exc = exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    if last_exc is not None:
+        raise last_exc
+    raise OSError(f"Failed to connect to {host}")
+
+
+def _request_os_default(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 6.0,
+) -> Tuple[int, bytes, Dict[str, str]]:
+    """
+    Execute an HTTP/HTTPS GET using the OS default IP family precedence (IPv6/IPv4),
+    matching the exact network stack libVLC uses when fetching remote segments.
+    """
+    req_headers = {
+        "User-Agent": FAKE_USER_AGENT,
+        "Accept": "*/*",
+    }
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, context=_SSL_CTX, timeout=timeout) as resp:
+        return resp.status, resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+
+
+def _host_supports_ipv6(host: str) -> bool:
+    """Return True if DNS advertises IPv6 (AAAA) records for host."""
+    if not host:
+        return False
+    try:
+        res = socket.getaddrinfo(host, 443, socket.AF_INET6, socket.SOCK_STREAM)
+        return bool(res)
+    except Exception:
+        return False
+
+
+def _decode_jwt_payload(token: Optional[str]) -> Dict[str, Any]:
+    """Decode JWT payload JSON without verification for non-security metadata inspection (e.g. is_hot)."""
+    if not token or not isinstance(token, str) or token.count(".") < 2:
+        return {}
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part).decode("utf-8", errors="ignore"))
+    except Exception:
+        return {}
+
 
 NON_MEDIA_EXTENSIONS = (
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".tiff",
@@ -333,7 +498,8 @@ class GenericWebExtractor(BaseExtractor):
                 "/play/", "/stream/", "/v/", "/hentai/", "/movie/",
                 "/phim/", "/episode/", "/anime/", "/view/", "/vod/",
                 "/film/", "/detail/", "/post/", "/archives/", "/bai-viet/",
-                "/xem-phim/",
+                "/xem-phim/", "/xem/", "/xem-video/", "/series/", "/drama/",
+                "/donghua/", "/hoat-hinh/", "/tap-",
             )
             if any(kw in path for kw in video_path_keywords):
                 return True
@@ -364,8 +530,11 @@ class GenericWebExtractor(BaseExtractor):
         max_height: int = 1080,
         timeout: int = 15,
         retries: int = 2,
+        user_agent: Optional[str] = None,
     ) -> ResolvedVideo:
-        stream_url, title, thumbnail = self.resolve_stream(url, timeout=timeout)
+        stream_url, title, thumbnail = self.resolve_stream(
+            url, cookie_file=cookie_file, user_agent=user_agent, max_height=max_height, timeout=timeout
+        )
         if stream_url:
             return ResolvedVideo(
                 stream_url=stream_url,
@@ -379,7 +548,12 @@ class GenericWebExtractor(BaseExtractor):
         raise VideoNotFoundError("Không tìm thấy luồng phát video cho liên kết web này.")
 
     def resolve_stream(
-        self, url: str, timeout: int = 15
+        self,
+        url: str,
+        cookie_file: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        max_height: int = 1080,
+        timeout: int = 15,
     ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """
         Main heuristic resolution pipeline:
@@ -398,27 +572,70 @@ class GenericWebExtractor(BaseExtractor):
         custom_thumb = None
 
         try:
-            req = urllib.request.Request(
+            parsed_initial = urllib.parse.urlparse(url)
+            cookie_header = _read_cookies_from_file(cookie_file, parsed_initial.netloc)
+            effective_ua = user_agent.strip() if (user_agent and isinstance(user_agent, str) and user_agent.strip()) else FAKE_USER_AGENT
+            req_headers = {
+                "User-Agent": effective_ua,
+                "Referer": url,
+            }
+            if cookie_header:
+                req_headers["Cookie"] = cookie_header
+
+            page_html, final_url = self._fetch_page_html(
                 url,
-                headers={
-                    "User-Agent": FAKE_USER_AGENT,
-                    "Referer": url,
-                },
+                headers=req_headers,
+                timeout=timeout,
             )
-            with urllib.request.urlopen(req, context=_SSL_CTX, timeout=timeout) as resp:
-                try:
-                    raw_geturl = resp.geturl()
-                    if isinstance(raw_geturl, str) and raw_geturl.startswith("http"):
-                        final_url = raw_geturl
-                except Exception:
-                    final_url = url
-                page_html = resp.read().decode("utf-8", errors="ignore")
+            if not page_html:
+                return None, custom_title, custom_thumb
 
             parsed_final = urllib.parse.urlparse(final_url)
             page_origin = f"{parsed_final.scheme}://{parsed_final.netloc}"
 
+            # --- Turnstile / WAF Protected SPA Fail-Fast Guard ---
+            # If site is protected by Cloudflare Turnstile or Encrypted Boot WAF and no valid clearance cookie was passed
+            is_turnstile_protected = (
+                "challenges.cloudflare.com/turnstile" in page_html
+                or "cf-turnstile" in page_html
+                or ('id="boot"' in page_html and "<video" not in page_html and "<source" not in page_html)
+            )
+            if is_turnstile_protected and "cf_clearance" not in (cookie_header or ""):
+                logger.warning("Trang web yêu cầu xác thực Cloudflare Turnstile trên trình duyệt: %s", final_url)
+                raise ResolverError(
+                    "Trang web này yêu cầu xác thực Cloudflare Turnstile trên trình duyệt.\n"
+                    "Vui lòng mở trang trên trình duyệt và bấm vào biểu tượng tiện ích FB Video Watcher để phát!"
+                )
+
             # --- Extract Title & Thumbnail ---
             custom_title, custom_thumb = self._extract_metadata(page_html)
+
+            # --- Engine G: SPA REST API & Tokenized Manifest Hunter ---
+            spa_stream, spa_ref, spa_title, spa_thumb = self._probe_spa_api_manifest(
+                page_html, final_url, max_height=max_height, timeout=timeout
+            )
+            if spa_stream:
+                return spa_stream, spa_title or custom_title, spa_thumb or custom_thumb
+
+            # --- Engine G2: SSR Hydration Payload Hunter (__NEXT_DATA__, __next_f, __NUXT__, Inertia) ---
+            ssr_stream, ssr_ref = self._extract_ssr_hydration_media(page_html, final_url)
+            if ssr_stream:
+                proxied = self._route_proxy_if_needed(ssr_stream, ssr_ref or page_origin)
+                return proxied, custom_title, custom_thumb
+
+            # --- Engine G3: Universal CSR SPA Bundle & REST API Discovery ---
+            bundle_stream, bundle_ref, bundle_title, bundle_thumb = self._probe_spa_bundle_api(
+                page_html,
+                final_url,
+                cookie_file=cookie_file,
+                cookie_header=cookie_header,
+                user_agent=effective_ua,
+                max_height=max_height,
+                timeout=timeout,
+            )
+            if bundle_stream:
+                proxied = self._route_proxy_if_needed(bundle_stream, bundle_ref or page_origin)
+                return proxied, bundle_title or custom_title, bundle_thumb or custom_thumb
 
             # --- Engine A: Player Config Hunter ---
             stream_candidate, candidate_referer = self._hunt_player_configs(page_html, final_url, timeout=timeout)
@@ -457,6 +674,8 @@ class GenericWebExtractor(BaseExtractor):
                 return proxied, custom_title, custom_thumb
 
             return None, custom_title, custom_thumb
+        except ResolverError:
+            raise
         except Exception as exc:
             logger.debug("Error in GenericWebExtractor.resolve_stream: %s", exc)
             return None, custom_title, custom_thumb
@@ -469,6 +688,879 @@ class GenericWebExtractor(BaseExtractor):
     # -------------------------------------------------------------------------
     # Internal Heuristic Engines
     # -------------------------------------------------------------------------
+
+    def _probe_spa_api_manifest(
+        self, html_text: str, base_url: str, max_height: int = 1080, timeout: int = 15
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """
+        Engine G: Universal SPA REST API & Tokenized Manifest Hunter.
+        Detects Single Page Applications (React/Vue/Vite/Next) where HTML contains
+        only a mount container (<div id="root">, <div id="app">) and extracts stream
+        via REST API patterns with dynamic IP-family matching (IPv6/IPv4) and HLS fMP4 rewriting.
+        """
+        try:
+            parsed = urllib.parse.urlparse(base_url)
+            path = parsed.path
+
+            # 1. Video ID extraction from URL patterns:
+            # e.g., /video/219346, /watch/slug/5, /v/12345, /detail/999
+            vid_match = re.search(r"/(?:video|watch|v|detail)/.*?(\d+)(?:/|$|\?)", path)
+            if not vid_match:
+                vid_match = re.search(r"[?&](?:v|video_id|vid|id)=(\d+)", parsed.query)
+            if not vid_match:
+                return None, None, None, None
+
+            video_id = vid_match.group(1)
+            api_origin = f"{parsed.scheme}://{parsed.netloc}"
+            step_timeout = min(6.0, max(3.0, float(timeout)))
+
+            # 2. Check for SPA Video Metadata API
+            metadata_candidates = [
+                f"{api_origin}/api/v1/videos/{video_id}",
+                f"{api_origin}/api/v1/video/{video_id}",
+                f"{api_origin}/api/videos/{video_id}",
+            ]
+            meta_data = None
+            for meta_url in metadata_candidates:
+                try:
+                    status, body, _ = _request_ipv4(meta_url, headers={"Referer": base_url}, timeout=step_timeout)
+                    if status == 200 and body:
+                        meta_data = json.loads(body.decode("utf-8", errors="ignore"))
+                        break
+                except Exception:
+                    continue
+
+            title = None
+            thumb = None
+            if isinstance(meta_data, dict):
+                translations = meta_data.get("title_translations") or {}
+                title = translations.get("vi") or translations.get("en") or meta_data.get("title") or meta_data.get("name")
+                for key in ("cover", "thumbnail", "poster", "cover_url", "image_url"):
+                    val = meta_data.get(key)
+                    if isinstance(val, str) and val.startswith("http"):
+                        thumb = val
+                        break
+                if not thumb:
+                    storage = meta_data.get("storage_base")
+                    if isinstance(storage, str) and storage.startswith("http"):
+                        thumb = f"{storage.rstrip('/')}/covers/{video_id}/640.jpg"
+
+            # 3. Fetch Master Manifest
+            manifest_candidates = [
+                f"{api_origin}/api/v1/videos/{video_id}/manifest/master.m3u8",
+                f"{api_origin}/api/v1/video/{video_id}/manifest/master.m3u8",
+            ]
+            master_m3u8 = None
+            active_manifest_url = None
+            for m_url in manifest_candidates:
+                try:
+                    status, body, _ = _request_ipv4(m_url, headers={"Referer": base_url}, timeout=step_timeout)
+                    if status == 200 and b"#EXTM3U" in body:
+                        master_m3u8 = body.decode("utf-8", errors="ignore")
+                        active_manifest_url = m_url
+                        break
+                except Exception:
+                    continue
+
+            if not master_m3u8:
+                return None, None, title, thumb
+
+            lines = [l.strip() for l in master_m3u8.splitlines() if l.strip()]
+            variant_files = [l for l in lines if not l.startswith("#") and ".m3u8" in l]
+            if not variant_files:
+                return None, None, title, thumb
+
+            def _pick_variant(variants: List[str], cap_height: int) -> str:
+                if cap_height and cap_height <= 480:
+                    prefs = ["sv1", "360", "480", "sv2", "720", "sv3", "1080"]
+                elif cap_height and cap_height <= 720:
+                    prefs = ["sv2", "720", "sv1", "360", "sv3", "1080"]
+                else:
+                    prefs = ["sv3", "1080", "sv2", "720", "sv1", "360"]
+                for pref in prefs:
+                    found = next((v for v in variants if pref in v.lower()), None)
+                    if found:
+                        return found
+                return variants[-1]
+
+            def _extract_cdn_origin(m3u8_text: str) -> Optional[str]:
+                for raw_l in m3u8_text.splitlines():
+                    s_l = raw_l.strip()
+                    if s_l.startswith("#EXT-X-MAP:URI="):
+                        mm = re.search(r'#EXT-X-MAP:URI="(https?://[^"/]+)', s_l)
+                        if mm:
+                            return mm.group(1)
+                    elif s_l.startswith(("http://", "https://")):
+                        p_seg = urllib.parse.urlparse(s_l)
+                        if p_seg.scheme and p_seg.netloc:
+                            return f"{p_seg.scheme}://{p_seg.netloc}"
+                return None
+
+            # 4. Probe sub-manifest from api_origin first to dynamically discover the real CDN host
+            #    and determine whether that CDN is IPv6-capable (Dual-Stack) or IPv4-only.
+            probe_variant = _pick_variant(variant_files, max_height or 1080)
+            probe_sub_url = urllib.parse.urljoin(active_manifest_url, probe_variant)
+            probed_sub_text = None
+            cdn_origin = None
+            try:
+                p_status, p_body, _ = _request_ipv4(probe_sub_url, headers={"Referer": base_url}, timeout=step_timeout)
+                if p_status == 200 and b"#EXTM3U" in p_body:
+                    probed_sub_text = p_body.decode("utf-8", errors="ignore")
+                    cdn_origin = _extract_cdn_origin(probed_sub_text)
+            except Exception:
+                pass
+
+            if not cdn_origin and isinstance(meta_data, dict):
+                storage_str = meta_data.get("storage_base") or ""
+                if isinstance(storage_str, str) and storage_str.startswith("http"):
+                    p_stor = urllib.parse.urlparse(storage_str)
+                    cdn_origin = f"{p_stor.scheme}://customers.{'.'.join(p_stor.netloc.split('.')[-2:])}"
+
+            cdn_hostname = urllib.parse.urlparse(cdn_origin).hostname if cdn_origin else ""
+            cdn_has_ipv6 = _host_supports_ipv6(cdn_hostname) if cdn_hostname else False
+
+            # 5. Obtain CDN Access Token using the EXACT IP family VLC will use to reach cdn_hostname
+            #    - Dual-Stack CDN (has AAAA records): query geo over OS default (matches VLC's IPv6/IPv4)
+            #    - IPv4-only CDN (no AAAA records): force IPv4 so JWT IP matches VLC's IPv4 connection
+            access_token = None
+            geo_url = "https://files.iw01.xyz/edge/geo.js?json"
+            if cdn_hostname and "." in cdn_hostname:
+                root_dom = ".".join(cdn_hostname.split(".")[-2:])
+                geo_url = f"https://files.{root_dom}/edge/geo.js?json"
+
+            for attempt in range(2):
+                try:
+                    geo_status, geo_body = 0, b""
+                    if cdn_has_ipv6:
+                        try:
+                            geo_status, geo_body, _ = _request_os_default(geo_url, timeout=step_timeout)
+                        except Exception:
+                            geo_status, geo_body, _ = _request_ipv4(geo_url, timeout=step_timeout)
+                    else:
+                        geo_status, geo_body, _ = _request_ipv4(geo_url, timeout=step_timeout)
+
+                    if geo_status == 200 and geo_body:
+                        geo_json = json.loads(geo_body.decode("utf-8", errors="ignore"))
+                        token_v2 = geo_json.get("token_v2")
+                        expires = geo_json.get("expires")
+                        client_ip = geo_json.get("ip")
+                        if token_v2 and expires and client_ip:
+                            cdn_acc_url = (
+                                f"{api_origin}/api/v1/videos/{video_id}/cdn-access"
+                                f"?token_v2={urllib.parse.quote(str(token_v2))}"
+                                f"&expires={urllib.parse.quote(str(expires))}"
+                                f"&ip={urllib.parse.quote(str(client_ip))}"
+                            )
+                            if cdn_has_ipv6:
+                                try:
+                                    cdn_status, cdn_body, _ = _request_os_default(
+                                        cdn_acc_url, headers={"Referer": base_url}, timeout=step_timeout
+                                    )
+                                except Exception:
+                                    cdn_status, cdn_body, _ = _request_ipv4(
+                                        cdn_acc_url, headers={"Referer": base_url}, timeout=step_timeout
+                                    )
+                            else:
+                                cdn_status, cdn_body, _ = _request_ipv4(
+                                    cdn_acc_url, headers={"Referer": base_url}, timeout=step_timeout
+                                )
+                            if cdn_status == 200 and cdn_body:
+                                cdn_info = json.loads(cdn_body.decode("utf-8", errors="ignore"))
+                                access_token = cdn_info.get("access_token")
+                                if access_token:
+                                    break
+                except Exception as geo_exc:
+                    logger.debug("Geo CDN token probe attempt %d failed: %s", attempt + 1, geo_exc)
+
+            # 6. Respect JWT is_hot cap (non-hot videos cap smoothly at 720p to prevent cold-storage 1080p stalls)
+            effective_max_height = max_height if (max_height and max_height > 0) else 1080
+            if access_token:
+                jwt_claims = _decode_jwt_payload(access_token)
+                if jwt_claims.get("is_hot") is False:
+                    effective_max_height = min(effective_max_height, 720)
+
+            chosen_variant = _pick_variant(variant_files, effective_max_height)
+
+            # 7. Fetch final sub-manifest (reuse probed_sub_text if same variant, else fetch from api_origin or CDN fallback)
+            sub_m3u8_text = None
+            sub_url = urllib.parse.urljoin(active_manifest_url, chosen_variant)
+            if chosen_variant == probe_variant and probed_sub_text:
+                sub_m3u8_text = probed_sub_text
+            else:
+                try:
+                    sub_status, sub_body_bytes, _ = _request_ipv4(
+                        sub_url, headers={"Referer": base_url}, timeout=step_timeout
+                    )
+                    if sub_status == 200 and b"#EXTM3U" in sub_body_bytes:
+                        sub_m3u8_text = sub_body_bytes.decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+
+            # Fallback to direct CDN manifest (with segment_path=hls) if api_origin returned 5xx (e.g. Cloudflare 530)
+            if not sub_m3u8_text and access_token:
+                fallback_host = cdn_origin or api_origin
+                clean_variant = chosen_variant.split("?")[0]
+                cdn_sub_url = (
+                    f"{fallback_host}/api/v1/videos/{video_id}/manifest/{clean_variant}"
+                    f"?access_token={access_token}&segment_path=hls"
+                )
+                try:
+                    sub_status, sub_body_bytes, _ = _request_ipv4(
+                        cdn_sub_url, headers={"Referer": base_url}, timeout=step_timeout
+                    )
+                    if sub_status == 200 and b"#EXTM3U" in sub_body_bytes:
+                        sub_m3u8_text = sub_body_bytes.decode("utf-8", errors="ignore")
+                        sub_url = cdn_sub_url
+                except Exception:
+                    pass
+
+            if not sub_m3u8_text:
+                return None, None, title, thumb
+
+            # 8. HLS fMP4 Segment Rewrite (ensure absolute URLs & attach access_token to #EXT-X-MAP and segments)
+            rewritten_lines = []
+            for line in sub_m3u8_text.splitlines():
+                line_str = line.strip()
+                if not line_str:
+                    continue
+                if line_str.startswith("#EXT-X-MAP:URI="):
+                    map_m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', line_str)
+                    if map_m:
+                        init_uri = map_m.group(1)
+                        if not init_uri.startswith("http"):
+                            init_uri = urllib.parse.urljoin(sub_url, init_uri)
+                        if access_token and "access_token=" not in init_uri:
+                            sep = "&" if "?" in init_uri else "?"
+                            init_uri = f"{init_uri}{sep}access_token={access_token}"
+                        rewritten_lines.append(f'#EXT-X-MAP:URI="{init_uri}"')
+                    else:
+                        rewritten_lines.append(line_str)
+                elif not line_str.startswith("#"):
+                    seg_uri = line_str
+                    if not seg_uri.startswith("http"):
+                        seg_uri = urllib.parse.urljoin(sub_url, seg_uri)
+                    if access_token and "access_token=" not in seg_uri:
+                        sep = "&" if "?" in seg_uri else "?"
+                        seg_uri = f"{seg_uri}{sep}access_token={access_token}"
+                    rewritten_lines.append(seg_uri)
+                else:
+                    rewritten_lines.append(line_str)
+
+            # 9. Write to temporary HLS playlist file in %TEMP%\fbw_hls\
+            temp_dir = Path(tempfile.gettempdir()) / "fbw_hls"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            _clean_old_temp_hls_files(temp_dir)
+
+            safe_vid = re.sub(r"[^\w-]", "_", str(video_id))
+            target_file = temp_dir / f"fbw_spa_{safe_vid}_{int(time.time())}.m3u8"
+            target_file.write_text("\n".join(rewritten_lines), encoding="utf-8")
+
+            local_stream_url = target_file.as_uri()
+            return local_stream_url, base_url, title, thumb
+
+        except Exception as exc:
+            logger.debug("SPA API manifest probe failed: %s", exc)
+            return None, None, None, None
+
+    # -------------------------------------------------------------------------
+    # Browser TLS Fallback + Universal SSR Hydration & CSR SPA REST Discovery
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _fetch_page_html(
+        url: str,
+        headers: Dict[str, str],
+        timeout: int = 15,
+        max_bytes: int = 4 * 1024 * 1024,
+    ) -> Tuple[Optional[str], str]:
+        """Fetch page HTML via urllib with fail-soft curl_cffi TLS impersonation fallback on 403/503/SSL."""
+        final_url = url
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, context=_SSL_CTX, timeout=timeout) as resp:
+                try:
+                    raw_geturl = resp.geturl()
+                    if isinstance(raw_geturl, str) and raw_geturl.startswith("http"):
+                        final_url = raw_geturl
+                except Exception:
+                    final_url = url
+                body = resp.read(max_bytes)
+                return body.decode("utf-8", errors="ignore"), final_url
+        except (urllib.error.HTTPError, urllib.error.URLError, ssl.SSLError, OSError) as exc:
+            http_code = getattr(exc, "code", None)
+            should_retry_cffi = (
+                http_code in (403, 503, 520, 521, 522, 525)
+                or isinstance(exc, ssl.SSLError)
+            )
+            if not should_retry_cffi:
+                raise
+            try:
+                from curl_cffi import requests as cffi_requests
+                r = cffi_requests.get(
+                    url,
+                    headers=headers,
+                    impersonate="chrome",
+                    timeout=min(12, max(4, timeout)),
+                    allow_redirects=True,
+                )
+                if r.status_code == 200 and r.content:
+                    r_url = str(getattr(r, "url", "") or "")
+                    if r_url.startswith("http"):
+                        final_url = r_url
+                    return r.content[:max_bytes].decode("utf-8", errors="ignore"), final_url
+            except Exception as cffi_exc:
+                logger.debug("curl_cffi HTML fallback failed for %s: %s", url, cffi_exc)
+            raise
+
+    @staticmethod
+    def _extract_root_domain(host: str) -> str:
+        """Return registrable root domain for same-site API origin validation (SSRF guard)."""
+        h = (host or "").strip().lower().split(":")[0].rstrip(".")
+        parts = [p for p in h.split(".") if p]
+        if len(parts) <= 2:
+            return h
+        # Handle common 2-level public suffixes (e.g. .com.vn, .co.uk, .com.au)
+        if len(parts[-1]) == 2 and parts[-2] in ("com", "net", "org", "co", "gov", "edu", "ac"):
+            return ".".join(parts[-3:])
+        return ".".join(parts[-2:])
+
+    @classmethod
+    def _is_same_site_origin(cls, candidate_url: str, page_host: str) -> bool:
+        """Strictly ensure discovered API endpoints stay on the same registrable site (no SSRF)."""
+        try:
+            p = urllib.parse.urlparse(candidate_url)
+            if p.scheme not in ("http", "https") or not p.hostname:
+                return False
+            cand_host = p.hostname.lower().rstrip(".")
+            if cand_host in ("localhost", "127.0.0.1", "::1") or cand_host.endswith(".local"):
+                return False
+            root = cls._extract_root_domain(page_host)
+            if not root or "." not in root:
+                return False
+            return cand_host == root or cand_host.endswith("." + root)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _extract_stream_from_json_obj(obj: Any) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Recursively walk a parsed JSON structure (iterative stack, zero recursion) to find
+        playable stream URLs (HLS/MP4/DASH) or YouTube video references.
+        Returns (stream_or_youtube_url, kind) where kind is 'direct' | 'youtube' | None.
+        """
+        preferred_keys = frozenset({
+            "playbackurl", "streamurl", "stream_url", "videourl", "video_url",
+            "hlsurl", "hls_url", "manifesturl", "manifest_url", "m3u8",
+            "m3u8url", "m3u8_url", "mp4url", "mp4_url", "file", "src", "source",
+            "play_url", "playurl", "media_url", "mediaurl", "url",
+        })
+        fallback_direct: Optional[str] = None
+        youtube_candidate: Optional[str] = None
+        stack: List[Any] = [obj]
+        visited = 0
+        while stack and visited < 1500:
+            visited += 1
+            node = stack.pop()
+            if isinstance(node, dict):
+                node_type = str(node.get("type") or node.get("sourceType") or "").lower()
+                for k, v in node.items():
+                    kl = str(k).lower()
+                    if isinstance(v, str):
+                        val = v.strip()
+                        if not val:
+                            continue
+                        vl = val.lower()
+                        # Check YouTube backup/source explicitly
+                        if ("youtube.com/watch" in vl or "youtu.be/" in vl) and not youtube_candidate:
+                            youtube_candidate = val
+                            continue
+                        if (
+                            (
+                                node_type == "youtube"
+                                and kl in ("videoid", "video_id", "youtubeid", "youtube_id", "youtubevideoid", "youtube_video_id", "ytid", "yt_id", "id")
+                            )
+                            or ("youtube" in kl and "id" in kl)
+                        ) and re.match(r"^[A-Za-z0-9_-]{11}$", val):
+                            youtube_candidate = f"https://www.youtube.com/watch?v={val}"
+                            continue
+                        if not _is_valid_media_candidate(val):
+                            continue
+                        has_media_ext = any(ext in vl for ext in (".m3u8", ".mp4", ".mpd", ".webm", ".vl", "/manifest", "/hls/"))
+                        if kl in preferred_keys and (has_media_ext or node_type in ("hls", "mp4", "dash", "r2_hls", "video")):
+                            if ".m3u8" in vl or node_type in ("hls", "r2_hls"):
+                                return val, "direct"
+                            if fallback_direct is None:
+                                fallback_direct = val
+                        elif has_media_ext and fallback_direct is None:
+                            if not any(bad in vl for bad in ("thumbnail", "poster", "cover", "avatar", "sprite", "preview.jpg")):
+                                fallback_direct = val
+                    elif isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(node, list):
+                for item in reversed(node[:60]):
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+        if fallback_direct:
+            return fallback_direct, "direct"
+        if youtube_candidate:
+            return youtube_candidate, "youtube"
+        return None, None
+
+    @staticmethod
+    def _extract_entity_metadata_from_json(
+        obj: Any,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """
+        Extract (entity_id, resource_hint, rich_title, thumbnail_url) from a SPA watch/video JSON payload.
+        Works across common REST shapes: {data: {episode, season, series}}, {video: {...}}, {id, title, ...}.
+        """
+        root = obj.get("data") if isinstance(obj, dict) and isinstance(obj.get("data"), dict) else obj
+        if not isinstance(root, dict):
+            return None, None, None, None
+
+        entity_id: Optional[str] = None
+        resource_hint: Optional[str] = None
+        thumb: Optional[str] = None
+
+        ep = root.get("episode") if isinstance(root.get("episode"), dict) else None
+        vid_obj = root.get("video") if isinstance(root.get("video"), dict) else None
+        series = root.get("series") if isinstance(root.get("series"), dict) else None
+        season = root.get("season") if isinstance(root.get("season"), dict) else None
+
+        if ep and ep.get("id") is not None:
+            entity_id = str(ep["id"]).strip()
+            resource_hint = "episodes"
+        elif vid_obj and vid_obj.get("id") is not None:
+            entity_id = str(vid_obj["id"]).strip()
+            resource_hint = "videos"
+        elif root.get("id") is not None:
+            entity_id = str(root["id"]).strip()
+            resource_hint = "episodes" if "episode" in str(root.keys()).lower() else "videos"
+
+        # Compose clean human-readable title
+        series_title = None
+        if series:
+            series_title = series.get("title") or series.get("name")
+        ep_title = None
+        ep_num = None
+        if ep:
+            ep_title = ep.get("title") or ep.get("name")
+            ep_num = ep.get("episodeNumber") or ep.get("number")
+        season_num = season.get("seasonNumber") if season else None
+
+        title_parts: List[str] = []
+        if isinstance(series_title, str) and series_title.strip():
+            title_parts.append(series_title.strip())
+        if season_num is not None:
+            title_parts.append(f"Phần {season_num}")
+        if ep_num is not None:
+            title_parts.append(f"Tập {ep_num}")
+        if isinstance(ep_title, str) and ep_title.strip() and ep_title.strip() not in ("FULL", series_title):
+            if not title_parts or ep_title.strip().lower() not in " ".join(title_parts).lower():
+                title_parts.append(ep_title.strip())
+
+        if title_parts:
+            rich_title: Optional[str] = " - ".join(title_parts)
+        else:
+            raw_t = (
+                (vid_obj.get("title") if vid_obj else None)
+                or root.get("title")
+                or root.get("name")
+            )
+            rich_title = str(raw_t).strip() if isinstance(raw_t, str) and raw_t.strip() else None
+
+        for container in (ep, vid_obj, series, root):
+            if not isinstance(container, dict):
+                continue
+            for tk in ("thumbnail", "cover", "poster", "image", "cover_url", "thumbnail_url"):
+                val = container.get(tk)
+                if isinstance(val, str) and val.startswith("http"):
+                    thumb = val
+                    break
+            if thumb:
+                break
+
+        return entity_id, resource_hint, rich_title, thumb
+
+    def _extract_ssr_hydration_media(
+        self,
+        html_text: str,
+        base_url: str,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Engine G2: Universal SSR Hydration Payload Hunter.
+        Inspects __NEXT_DATA__, Next.js App Router self.__next_f, __NUXT_DATA__, and
+        Inertia data-page payloads for embedded playable media streams without executing JS.
+        """
+        if not html_text:
+            return None, None
+
+        parsed = urllib.parse.urlparse(base_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+
+        # 1. JSON script blocks (__NEXT_DATA__, __NUXT_DATA__)
+        for script_id in ("__NEXT_DATA__", "__NUXT_DATA__"):
+            m = re.search(
+                rf'<script[^>]+id=["\']{script_id}["\'][^>]*>(.*?)</script>',
+                html_text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if m:
+                raw_json = m.group(1).strip()
+                if raw_json and len(raw_json) <= 2 * 1024 * 1024:
+                    try:
+                        data = json.loads(raw_json)
+                        stream, kind = self._extract_stream_from_json_obj(data)
+                        del data
+                        if stream and kind == "direct":
+                            return stream, origin
+                    except Exception:
+                        pass
+
+        # 2. Inertia.js data-page="{...}" attribute
+        inertia_m = re.search(r'data-page="([^"]{20,})"', html_text)
+        if inertia_m and len(inertia_m.group(1)) <= 1024 * 1024:
+            try:
+                data = json.loads(html.unescape(inertia_m.group(1)))
+                stream, kind = self._extract_stream_from_json_obj(data)
+                del data
+                if stream and kind == "direct":
+                    return stream, origin
+            except Exception:
+                pass
+
+        # 3. Next.js App Router self.__next_f.push(...) escaped stream URLs
+        if "__next_f" in html_text:
+            for m in re.finditer(r'self\.__next_f\.push\(\[\d+\s*,\s*"(.*?)"\]\)', html_text, re.DOTALL):
+                chunk = m.group(1)
+                if ".m3u8" not in chunk and ".mp4" not in chunk and "playbackUrl" not in chunk:
+                    continue
+                unescaped = chunk.replace('\\"', '"').replace("\\/", "/").replace("\\u0026", "&")
+                for um in re.finditer(
+                    r'https?://[^\s"\'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"\'<>\\]*)?',
+                    unescaped,
+                    re.IGNORECASE,
+                ):
+                    cand = um.group(0)
+                    if _is_valid_media_candidate(cand):
+                        return cand, origin
+
+        return None, None
+
+    def _probe_spa_bundle_api(
+        self,
+        html_text: str,
+        base_url: str,
+        cookie_file: Optional[str] = None,
+        cookie_header: str = "",
+        user_agent: str = FAKE_USER_AGENT,
+        max_height: int = 1080,
+        timeout: int = 15,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """
+        Engine G3: Universal CSR SPA Bundle & REST API Discovery Engine.
+        Zero hardcoded domains: detects client-rendered SPA shells (Vite/React/Vue/Angular),
+        discovers same-site REST API base URLs and watch/episode/playback route templates from
+        inline scripts + the primary app JS bundle (<= 2 MB, immediately freed), and executes
+        bounded 1-2 hop REST metadata -> playback resolution.
+        """
+        if not html_text:
+            return None, None, None, None
+
+        lower_html = html_text.lower()
+        is_spa_shell = (
+            '<div id="root"' in lower_html
+            or '<div id="app"' in lower_html
+            or '<div id="__next"' in lower_html
+            or '<div id="__nuxt"' in lower_html
+            or ('type="module"' in lower_html and "<video" not in lower_html and "<iframe" not in lower_html)
+        )
+        if not is_spa_shell:
+            return None, None, None, None
+
+        parsed = urllib.parse.urlparse(base_url)
+        page_host = parsed.netloc.lower()
+        page_origin = f"{parsed.scheme}://{parsed.netloc}"
+        root_domain = self._extract_root_domain(page_host)
+        step_timeout = min(6.0, max(3.0, float(timeout)))
+
+        # Step 1: Extract normalized path segments from the page URL
+        raw_parts = [urllib.parse.unquote(seg) for seg in parsed.path.split("/") if seg]
+        leading_verbs = frozenset({
+            "xem", "watch", "play", "view", "video", "videos", "movie", "movies",
+            "film", "films", "phim", "xem-phim", "xem-video", "series", "episode",
+            "episodes", "anime", "donghua", "drama", "detail", "v", "vi", "en",
+        })
+        trimmed_parts = list(raw_parts)
+        while trimmed_parts and trimmed_parts[0].lower() in leading_verbs and len(trimmed_parts) > 1:
+            trimmed_parts.pop(0)
+        if not trimmed_parts:
+            return None, None, None, None
+
+        seg_num_re = re.compile(r"^(?:phan|season|tap|ep|episode|chuong|part|s|p)-?(\d+)$", re.IGNORECASE)
+        norm_parts = [
+            seg_num_re.sub(r"\1", seg) if seg_num_re.match(seg) else seg
+            for seg in trimmed_parts
+        ]
+
+        # Step 2: Discover same-site API base URLs and REST templates from inline scripts + primary entry bundle
+        api_bases: List[str] = []
+        exact_arity_prefixes: List[str] = []
+        other_watch_prefixes: List[str] = []
+        playback_templates: List[Tuple[str, str]] = []  # (resource, action) e.g. ("episodes", "playback")
+        target_arity = len(norm_parts)
+
+        def _add_api_base(cand: str) -> None:
+            clean = cand.strip().rstrip("/")
+            if clean and clean not in api_bases and self._is_same_site_origin(clean, page_host):
+                api_bases.append(clean)
+
+        escaped_root = re.escape(root_domain)
+        api_url_re = re.compile(
+            rf'["\'](https?://(?:api\.|[a-z0-9-]+\.)?{escaped_root}(?:/(?:api(?:/v\d+)?|v\d+))?)["\']',
+            re.IGNORECASE,
+        )
+
+        # Inspect inline scripts first (0 network cost)
+        for m in api_url_re.finditer(html_text):
+            u = m.group(1)
+            if "/api" in u.lower() or "://api." in u.lower() or re.search(r"/v\d+$", u.lower()):
+                _add_api_base(u)
+
+        # Fetch at most 1 primary SPA entry JS bundle (e.g. /assets/index-*.js, /static/js/main.*.js)
+        script_srcs = re.findall(r'<script[^>]+src=["\']([^"\']+\.js(?:\?[^"\']*)?)["\']', html_text, re.IGNORECASE)
+        entry_bundle_url: Optional[str] = None
+        for src in script_srcs:
+            abs_src = urllib.parse.urljoin(base_url, src)
+            if not self._is_same_site_origin(abs_src, page_host):
+                continue
+            sl = abs_src.lower()
+            if any(skip in sl for skip in ("analytics", "beacon", "gtag", "ads", "cloudflareinsights")):
+                continue
+            if any(hint in sl for hint in ("/assets/index", "/assets/main", "/assets/app", "main.", "app.", "index.")):
+                entry_bundle_url = abs_src
+                break
+            if entry_bundle_url is None:
+                entry_bundle_url = abs_src
+
+        js_text: Optional[str] = None
+        if entry_bundle_url:
+            try:
+                js_req = urllib.request.Request(
+                    entry_bundle_url,
+                    headers={"User-Agent": user_agent, "Referer": base_url},
+                )
+                with urllib.request.urlopen(js_req, context=_SSL_CTX, timeout=step_timeout) as resp:
+                    raw_js = resp.read(2 * 1024 * 1024)  # Strict 2 MB cap
+                js_text = raw_js.decode("utf-8", errors="ignore")
+                del raw_js
+            except Exception as exc:
+                logger.debug("SPA entry JS fetch skipped (%s): %s", entry_bundle_url, exc)
+
+        if js_text:
+            try:
+                for m in api_url_re.finditer(js_text):
+                    u = m.group(1)
+                    if "/api" in u.lower() or "://api." in u.lower() or re.search(r"/v\d+$", u.lower()):
+                        _add_api_base(u)
+
+                if not api_bases:
+                    for rel_m in re.finditer(r'["\'](/api(?:/v\d+)?)["\']', js_text, re.IGNORECASE):
+                        _add_api_base(f"{page_origin}{rel_m.group(1)}")
+
+                # Discover watch/entity multi-segment templates and match placeholder arity:
+                # e.g. `/watch/${e}/${n}/${s}` or "GET /watch/*/*/*" -> prefix="watch", arity=3
+                for m in re.finditer(
+                    r'(?:`|["\']GET\s+)/([a-z0-9_-]+)((?:/(?:\$\{[^}]+\}|\*)){1,4})(?=[`"\'?&\s])',
+                    js_text,
+                    re.IGNORECASE,
+                ):
+                    prefix = m.group(1).lower()
+                    arity = m.group(2).count("/")
+                    if prefix in ("watch", "episodes", "episode", "videos", "video", "movies", "movie", "films", "film", "series", "stream", "play"):
+                        if arity == target_arity:
+                            if prefix not in exact_arity_prefixes:
+                                exact_arity_prefixes.append(prefix)
+                        elif prefix not in other_watch_prefixes:
+                            other_watch_prefixes.append(prefix)
+
+                # Discover playback/stream sub-endpoint templates: e.g. `/episodes/${...}/playback`
+                for m in re.finditer(
+                    r'(?:`|["\']GET\s+)/([a-z0-9_-]+)/(?:\$\{[^}]+\}|\*)/(playback|stream|streams|sources|source|play|video|manifest)\b',
+                    js_text,
+                    re.IGNORECASE,
+                ):
+                    pair = (m.group(1).lower(), m.group(2).lower())
+                    if pair not in playback_templates:
+                        playback_templates.append(pair)
+            finally:
+                del js_text
+                gc.collect()
+
+        # Zero-spray discipline: ONLY probe endpoints explicitly discovered in the SPA bundle!
+        # Never brute-force speculative paths (avoids triggering WAF/404 IP rate-limits).
+        watch_prefixes: List[str] = list(exact_arity_prefixes)
+        if not watch_prefixes and other_watch_prefixes:
+            watch_prefixes.append(other_watch_prefixes[0])
+
+        if not api_bases or not watch_prefixes:
+            return None, None, None, None
+
+        def _fetch_api_json(api_url: str) -> Tuple[Optional[Any], Optional[str]]:
+            """Return (parsed_json, hard_block_error_msg). Stops immediately on 403/429."""
+            if not self._is_same_site_origin(api_url, page_host):
+                return None, None
+            hdrs = {
+                "User-Agent": user_agent,
+                "Accept": "application/json, */*",
+                "Origin": page_origin,
+                "Referer": f"{page_origin}/",
+            }
+            if cookie_header:
+                hdrs["Cookie"] = cookie_header
+            req = urllib.request.Request(api_url, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, context=_SSL_CTX, timeout=step_timeout) as resp:
+                    if resp.status != 200:
+                        return None, None
+                    raw = resp.read(1 * 1024 * 1024)  # Strict 1 MB JSON cap
+                data = json.loads(raw.decode("utf-8", errors="ignore"))
+                del raw
+                return data, None
+            except urllib.error.HTTPError as http_exc:
+                code = getattr(http_exc, "code", 0)
+                if code in (403, 429):
+                    err_msg = ""
+                    try:
+                        err_raw = http_exc.read(4096).decode("utf-8", errors="ignore")
+                        err_json = json.loads(err_raw)
+                        if isinstance(err_json, dict):
+                            err_obj = err_json.get("error")
+                            if isinstance(err_obj, dict) and err_obj.get("message"):
+                                err_msg = str(err_obj["message"]).strip()
+                            elif isinstance(err_json.get("message"), str):
+                                err_msg = err_json["message"].strip()
+                    except Exception:
+                        pass
+                    if err_msg:
+                        return None, f"Máy chủ nguồn video từ chối truy cập (HTTP {code}): {err_msg}"
+                    return None, f"Máy chủ nguồn video đang giới hạn truy cập (HTTP {code})."
+                return None, None
+            except Exception:
+                return None, None
+
+        # Step 3: Hop 1 — Resolve page route segments -> entity JSON (strictly bounded, zero-404)
+        segment_variants: List[List[str]] = [norm_parts]
+        if trimmed_parts != norm_parts:
+            segment_variants.append(trimmed_parts)
+
+        hop1_data: Optional[Any] = None
+        active_api_base: Optional[str] = None
+        hop1_attempts = 0
+        for api_base in api_bases[:2]:
+            for prefix in watch_prefixes[:2]:
+                for segs in segment_variants:
+                    if hop1_attempts >= 3:
+                        break
+                    hop1_attempts += 1
+                    encoded_path = "/".join(urllib.parse.quote(s, safe="") for s in segs)
+                    candidate_url = f"{api_base}/{prefix}/{encoded_path}"
+                    data, block_err = _fetch_api_json(candidate_url)
+                    if block_err:
+                        raise ResolverError(block_err)
+                    if isinstance(data, dict) and data:
+                        hop1_data = data
+                        active_api_base = api_base
+                        break
+                if hop1_data is not None:
+                    break
+            if hop1_data is not None:
+                break
+
+        if hop1_data is None or active_api_base is None:
+            return None, None, None, None
+
+        title: Optional[str] = None
+        thumb: Optional[str] = None
+        try:
+            entity_id, resource_hint, title, thumb = self._extract_entity_metadata_from_json(hop1_data)
+
+            # Check if Hop 1 already contains a direct stream URL
+            direct_url, kind = self._extract_stream_from_json_obj(hop1_data)
+            if direct_url and kind == "direct":
+                return direct_url, page_origin, title, thumb
+        finally:
+            del hop1_data
+
+        # Step 4: Hop 2 — Resolve entity_id -> explicitly discovered playback/stream sub-endpoint
+        if not entity_id:
+            return None, None, title, thumb
+
+        hop2_pairs: List[Tuple[str, str]] = list(playback_templates)
+        if not hop2_pairs and resource_hint:
+            hop2_pairs.append((resource_hint, "playback"))
+
+        encoded_id = urllib.parse.quote(entity_id, safe="")
+        last_yt_error: Optional[str] = None
+        for res_name, action in hop2_pairs[:2]:
+            pb_url = f"{active_api_base}/{res_name}/{encoded_id}/{action}"
+            pb_data, block_err = _fetch_api_json(pb_url)
+            if block_err:
+                raise ResolverError(block_err)
+            if not isinstance(pb_data, dict):
+                continue
+            has_backup = False
+            try:
+                inner_pb = pb_data.get("data") if isinstance(pb_data.get("data"), dict) else pb_data
+                if isinstance(inner_pb, dict):
+                    has_backup = bool(inner_pb.get("backup"))
+                stream_url, kind = self._extract_stream_from_json_obj(pb_data)
+            finally:
+                del pb_data
+
+            if stream_url and kind == "direct":
+                logger.info("SPA Bundle API resolved direct stream via %s", pb_url)
+                return stream_url, page_origin, title, thumb
+            if stream_url and kind == "youtube":
+                try:
+                    from main.extractors.youtube import YouTubeExtractor
+                    yt_res = YouTubeExtractor().extract(
+                        stream_url,
+                        cookie_file=cookie_file,
+                        max_height=max_height,
+                        timeout=timeout,
+                    )
+                    if yt_res and yt_res.stream_url:
+                        return yt_res.stream_url, None, title or yt_res.title, thumb or yt_res.thumbnail
+                except Exception as yt_exc:
+                    last_yt_error = str(yt_exc).strip()
+                    logger.debug("SPA YouTube-backed playback delegation failed: %s", yt_exc)
+                    # If the site advertises a backup stream and user provided auth cookies, try once
+                    if has_backup and cookie_header:
+                        b_data, _b_err = _fetch_api_json(f"{pb_url}?source=r2")
+                        if isinstance(b_data, dict):
+                            try:
+                                b_stream, b_kind = self._extract_stream_from_json_obj(b_data)
+                            finally:
+                                del b_data
+                            if b_stream and b_kind == "direct":
+                                logger.info("SPA Bundle API resolved backup stream via %s?source=r2", pb_url)
+                                return b_stream, page_origin, title, thumb
+
+        if last_yt_error:
+            backup_hint = (
+                " (nguồn dự phòng của trang yêu cầu tài khoản đăng nhập/VIP)."
+                if has_backup
+                else "."
+            )
+            raise ResolverError(
+                f"Video gốc trên YouTube không khả dụng hoặc đã bị chặn bản quyền{backup_hint}\n"
+                f"Chi tiết: {last_yt_error}"
+            )
+
+        gc.collect()
+        return None, None, title, thumb
+
 
     def _extract_metadata(self, html_text: str) -> Tuple[Optional[str], Optional[str]]:
         """Extract clean video title and thumbnail URL from HTML."""

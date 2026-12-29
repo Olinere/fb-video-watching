@@ -147,6 +147,26 @@ MAX_QUEUE_ITEMS = 500
 MAX_COLLECTION_ENTRIES = 200
 COLLECTION_PAGE_SIZE = 100
 
+# --- YouTube Watch Progress Sync (Event-Driven, Opt-In) ---
+YOUTUBE_SYNC_MIN_WATCH_SECONDS = 10.0
+YOUTUBE_SYNC_MIN_DURATION_SECONDS = 30.0
+YOUTUBE_SYNC_MIN_DELTA_SECONDS = 3.0
+YOUTUBE_SYNC_CHECKPOINT_DELTA_SECONDS = 5.0
+YOUTUBE_SYNC_COMPLETION_RATIO = 0.95
+YOUTUBE_SYNC_COMPLETION_TAIL_SECONDS = 15.0
+YOUTUBE_SYNC_INBOUND_MIN_SECONDS = 5.0
+YOUTUBE_SYNC_HTTP_TIMEOUT_SECONDS = 4.0
+YOUTUBE_SYNC_INBOUND_TIMEOUT_SECONDS = 2.5
+YOUTUBE_SYNC_EXIT_TIMEOUT_SECONDS = 1.5
+YOUTUBE_SYNC_DIAGNOSTIC_TIMEOUT_SECONDS = 5.0
+YOUTUBE_SYNC_MAX_PENDING_ITEMS = 20
+YOUTUBE_SYNC_PENDING_TTL_SECONDS = 7 * 86400
+YOUTUBE_SYNC_INBOUND_CACHE_MAX_ITEMS = 50
+YOUTUBE_SYNC_INBOUND_CACHE_TTL_SECONDS = 300.0
+YOUTUBE_SYNC_STARTUP_DRAIN_DELAY_MS = 5000
+YOUTUBE_HISTORY_BROWSER_MAX_ITEMS = 60
+YOUTUBE_HISTORY_BROWSER_TIMEOUT_SECONDS = 6.0
+
 # --- URL Matching Pattern ---
 # Supports all web video URLs (Facebook, Bilibili, YouTube, TikTok, Douyin, X/Twitter, etc.)
 URL_PATTERN = re.compile(
@@ -188,6 +208,7 @@ DEFAULT_SETTINGS = {
     },
     "ui": {
         "theme": "system",           # "system" | "dark" | "light"
+        "theme_style": "classic",    # "classic" | "glass"
         "seek_short": 5,             # seconds
         "seek_long": 30,             # seconds
         "always_on_top": False,
@@ -211,6 +232,7 @@ DEFAULT_SETTINGS = {
     "playback": {
         "last_url": "",              # Remembered URL from last session
         "resume_playback": True,     # Auto-resume from last saved position
+        "youtube_watch_sync": False, # Opt-in 2-way YouTube watch progress sync (requires cookies.txt)
         "loop_enabled": False,       # Repeat video playback
         "queue_loop_enabled": False, # Repeat the queue after a natural end
         "queue_persist": True,       # Auto-persist queue across sessions by default

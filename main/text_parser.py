@@ -44,6 +44,8 @@ class ParsedVideoItem:
     description: str = ""
     source_name: str = "Web"
     canonical_key: str = ""
+    duration_ms: Optional[int] = None
+    content_id: Optional[str] = None
 
 
 class SmartTextParser:
@@ -152,15 +154,23 @@ class SmartTextParser:
 
         # YouTube normalization
         if "youtu.be" in netloc:
-            video_id = path.lstrip("/")
+            video_id = path.lstrip("/").split("/")[0]
             if video_id:
                 return f"yt:{video_id}"
         elif "youtube.com" in netloc:
             qs = dict(parse_qsl(parsed.query))
-            if "v" in qs:
+            if "v" in qs and qs["v"]:
                 return f"yt:{qs['v']}"
+            if path.lower() == "/playlist" and "list" in qs and qs["list"]:
+                return f"yt:playlist:{qs['list']}"
             if path.startswith("/shorts/"):
-                return f"yt:{path.split('/shorts/')[-1]}"
+                short_id = path.split("/shorts/")[-1].split("/")[0]
+                if short_id:
+                    return f"yt:{short_id}"
+            if path.startswith("/live/"):
+                live_id = path.split("/live/")[-1].split("/")[0]
+                if live_id:
+                    return f"yt:{live_id}"
 
         # Facebook Reel / Watch normalization
         if "facebook.com" in netloc or "fb.watch" in netloc:
@@ -175,6 +185,57 @@ class SmartTextParser:
 
         # Default canonical representation: domain + path without trailing slash
         return f"{netloc}{path}"
+
+    @classmethod
+    def _has_youtube_single_video_id(cls, parsed) -> bool:
+        """Return True if parsed URL identifies a single YouTube video (watch?v=, youtu.be/<id>, /shorts/<id>, /live/<id>, /embed/<id>)."""
+        netloc = (parsed.netloc or "").lower()
+        path_parts = [p for p in (parsed.path or "").split("/") if p]
+        qs = parse_qs(parsed.query)
+        if qs.get("v"):
+            return True
+        if "youtu.be" in netloc:
+            return bool(path_parts and path_parts[0].lower() != "playlist")
+        if "youtube.com" in netloc and len(path_parts) >= 2:
+            if path_parts[0].lower() in ("shorts", "live", "embed", "v"):
+                return True
+        return False
+
+    @classmethod
+    def is_pure_playlist_url(cls, url: str) -> bool:
+        """Return True for dedicated playlist/album URLs (excludes single video links carrying ?list=...)."""
+        if not url or not isinstance(url, str):
+            return False
+        try:
+            parsed = urlparse(url.strip())
+        except Exception:
+            return False
+        if cls._has_youtube_single_video_id(parsed):
+            return False
+        qs = parse_qs(parsed.query)
+        path = parsed.path.lower()
+        return bool(qs.get("list") or "/playlist/" in path or "/album/" in path)
+
+    @classmethod
+    def extract_watch_playlist_url(cls, url: str) -> Optional[str]:
+        """Extract canonical YouTube playlist URL from any single-video YouTube link carrying ?list=PL... (ignores Mix RD...)."""
+        if not url or not isinstance(url, str):
+            return None
+        try:
+            parsed = urlparse(url.strip())
+        except Exception:
+            return None
+        netloc = parsed.netloc.lower()
+        if "youtube.com" not in netloc and "youtu.be" not in netloc:
+            return None
+        qs = parse_qs(parsed.query)
+        list_vals = qs.get("list")
+        if not list_vals or not cls._has_youtube_single_video_id(parsed):
+            return None
+        list_id = (list_vals[0] or "").strip()
+        if not list_id or list_id.upper().startswith("RD"):
+            return None
+        return f"https://www.youtube.com/playlist?list={list_id}"
 
     @classmethod
     def clean_context_text(cls, text: str) -> str:

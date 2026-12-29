@@ -51,7 +51,12 @@ class SettingsDialog:
         initial_tab: str = "general",
         on_dev_mode_unlocked: Optional[Callable[[], None]] = None,
         on_osd_message: Optional[Callable[[str], None]] = None,
+        privacy_enabled_getter: Optional[Callable[[], bool]] = None,
     ):
+        self.parent = parent
+        self._privacy_enabled_getter = privacy_enabled_getter
+        self._yt_sync_test_seq = 0
+        self._yt_sync_testing = False
         self.top = tk.Toplevel(parent)
         self.top.withdraw()  # Crucial: hide until fully built so user never sees drawing steps
         # Unit tests use a withdrawn root. Keep this dialog hidden in that mode
@@ -215,6 +220,8 @@ class SettingsDialog:
         set_windows_dark_titlebar(self.top, dark=is_dark)
         colors = self.theme.PALETTES[self.theme.current_theme]
         self.top.configure(bg=colors["bg"])
+        if hasattr(self.theme, "apply_window_chrome"):
+            self.theme.apply_window_chrome(self.top, alpha=0.93, backdrop="acrylic")
 
         # 1. Top Header Banner (packed side=TOP)
         self._build_header(colors)
@@ -549,11 +556,33 @@ class SettingsDialog:
 
         tk.Label(
             card_display,
-            text="Tỷ lệ khung hình PiP:",
+            text="Phong cách giao diện:",
             bg=colors["bg"],
             fg=colors["fg"],
             font=("Segoe UI", 9),
         ).grid(row=2, column=0, sticky=tk.W, pady=4)
+        available_styles = self.theme.get_available_styles() if hasattr(self.theme, "get_available_styles") else [("classic", "Cổ điển")]
+        self._style_label_to_id = {label: sid for sid, label in available_styles}
+        self._style_id_to_label = {sid: label for sid, label in available_styles}
+        saved_style_id = self.settings.get("ui", "theme_style", default="classic")
+        initial_style_label = self._style_id_to_label.get(saved_style_id, available_styles[0][1])
+        self.theme_style_var = tk.StringVar(value=initial_style_label)
+        combo_style = ttk.Combobox(
+            card_display,
+            textvariable=self.theme_style_var,
+            values=[label for _, label in available_styles],
+            state="readonly",
+            width=16,
+        )
+        combo_style.grid(row=2, column=1, columnspan=2, sticky=tk.W, padx=6, pady=4)
+
+        tk.Label(
+            card_display,
+            text="Tỷ lệ khung hình PiP:",
+            bg=colors["bg"],
+            fg=colors["fg"],
+            font=("Segoe UI", 9),
+        ).grid(row=3, column=0, sticky=tk.W, pady=4)
         combo_pip = ttk.Combobox(
             card_display,
             textvariable=self.pip_aspect_ratio_var,
@@ -561,14 +590,14 @@ class SettingsDialog:
             state="readonly",
             width=10,
         )
-        combo_pip.grid(row=2, column=1, sticky=tk.W, padx=6, pady=4)
+        combo_pip.grid(row=3, column=1, sticky=tk.W, padx=6, pady=4)
         tk.Label(
             card_display,
             text="(16:9 Ngang, 9:16 Dọc)",
             font=("Segoe UI", 8),
             bg=colors["bg"],
             fg=colors["disabled"],
-        ).grid(row=2, column=2, sticky=tk.W)
+        ).grid(row=3, column=2, sticky=tk.W)
 
         self.always_top_var = tk.BooleanVar(value=self.settings.get("ui", "always_on_top", default=False))
         chk_top = tk.Checkbutton(
@@ -583,7 +612,7 @@ class SettingsDialog:
             highlightthickness=0,
             font=("Segoe UI", 9),
         )
-        chk_top.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(4, 2))
+        chk_top.grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=(4, 2))
 
         self.resume_playback_var = tk.BooleanVar(value=self.settings.get("playback", "resume_playback", default=True))
         chk_resume = tk.Checkbutton(
@@ -598,7 +627,75 @@ class SettingsDialog:
             highlightthickness=0,
             font=("Segoe UI", 9),
         )
-        chk_resume.grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=2)
+        chk_resume.grid(row=5, column=0, columnspan=3, sticky=tk.W, pady=2)
+
+        self.youtube_sync_var = tk.BooleanVar(
+            value=bool(self.settings.get("playback", "youtube_watch_sync", default=False))
+        )
+        self.chk_youtube_sync = tk.Checkbutton(
+            card_display,
+            text="Đồng bộ tiến độ xem YouTube 2 chiều (cần cookies.txt)",
+            variable=self.youtube_sync_var,
+            command=self._on_youtube_sync_toggle,
+            bg=colors["bg"],
+            fg=colors["fg"],
+            selectcolor=colors["entry_bg"],
+            activebackground=colors["bg"],
+            activeforeground=colors["fg"],
+            highlightthickness=0,
+            font=("Segoe UI", 9),
+        )
+        self.chk_youtube_sync.grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=(2, 0))
+
+        yt_sync_action_row = tk.Frame(card_display, bg=colors["bg"])
+        yt_sync_action_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, padx=(22, 0), pady=(2, 4))
+        self.btn_test_yt_sync = ttk.Button(
+            yt_sync_action_row,
+            text="🔍 Kiểm tra",
+            width=12,
+            command=self._on_test_youtube_sync,
+        )
+        self.btn_test_yt_sync.pack(side=tk.LEFT, anchor=tk.N)
+        self.btn_yt_sync_help = tk.Button(
+            yt_sync_action_row,
+            text="?",
+            font=("Segoe UI", 9, "bold"),
+            bg=colors["surface_variant"],
+            fg=colors["accent"],
+            activebackground=colors["surface"],
+            activeforeground=colors["accent"],
+            relief=tk.FLAT,
+            bd=0,
+            padx=7,
+            pady=2,
+            cursor="hand2",
+            command=self._open_youtube_sync_guide,
+        )
+        self.btn_yt_sync_help.pack(side=tk.LEFT, anchor=tk.N, padx=(4, 0))
+        self.lbl_yt_sync_status = tk.Label(
+            yt_sync_action_row,
+            text="",
+            bg=colors["bg"],
+            fg=colors["disabled"],
+            font=("Segoe UI", 8),
+            wraplength=210,
+            justify="left",
+            anchor="w",
+        )
+        self.lbl_yt_sync_status.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+
+        def _sync_yt_status_wrap(event=None):
+            try:
+                row_w = event.width if event is not None else yt_sync_action_row.winfo_width()
+                btn_w = self.btn_test_yt_sync.winfo_width() or self.btn_test_yt_sync.winfo_reqwidth()
+                help_w = self.btn_yt_sync_help.winfo_width() or self.btn_yt_sync_help.winfo_reqwidth()
+                avail = max(120, row_w - btn_w - help_w - 24)
+                self.lbl_yt_sync_status.configure(wraplength=avail)
+            except Exception:
+                pass
+
+        yt_sync_action_row.bind("<Configure>", _sync_yt_status_wrap)
+        self._on_youtube_sync_toggle()
 
         self.clipboard_auto_detect_var = tk.BooleanVar(value=self.settings.get("ui", "clipboard_auto_detect", default=True))
         chk_clip = tk.Checkbutton(
@@ -613,7 +710,7 @@ class SettingsDialog:
             highlightthickness=0,
             font=("Segoe UI", 9),
         )
-        chk_clip.grid(row=5, column=0, columnspan=3, sticky=tk.W, pady=2)
+        chk_clip.grid(row=8, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         chk_queue_persist = tk.Checkbutton(
             card_display,
@@ -627,7 +724,7 @@ class SettingsDialog:
             highlightthickness=0,
             font=("Segoe UI", 9),
         )
-        chk_queue_persist.grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=2)
+        chk_queue_persist.grid(row=9, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         chk_pip_auto = tk.Checkbutton(
             card_display,
@@ -641,7 +738,7 @@ class SettingsDialog:
             highlightthickness=0,
             font=("Segoe UI", 9),
         )
-        chk_pip_auto.grid(row=7, column=0, columnspan=3, sticky=tk.W, pady=2)
+        chk_pip_auto.grid(row=10, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         chk_fbvw_proto = tk.Checkbutton(
             card_display,
@@ -655,7 +752,7 @@ class SettingsDialog:
             highlightthickness=0,
             font=("Segoe UI", 9),
         )
-        chk_fbvw_proto.grid(row=8, column=0, columnspan=3, sticky=tk.W, pady=2)
+        chk_fbvw_proto.grid(row=11, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         # --- Left Column: Card 2 (Seek Steps) ---
         card_seek = tk.LabelFrame(
@@ -1164,6 +1261,124 @@ class SettingsDialog:
 
         self._refresh_ffmpeg_ui = _refresh_ffmpeg_status
         _refresh_ffmpeg_status()
+
+    def _on_youtube_sync_toggle(self) -> None:
+        """Enable/disable YouTube sync test button and invalidate stale probes when unchecked."""
+        enabled = bool(self.youtube_sync_var.get())
+        if not enabled:
+            self._yt_sync_test_seq += 1
+            self._yt_sync_testing = False
+            if hasattr(self, "lbl_yt_sync_status") and self.lbl_yt_sync_status.winfo_exists():
+                self.lbl_yt_sync_status.configure(text="")
+        if hasattr(self, "btn_test_yt_sync") and self.btn_test_yt_sync.winfo_exists():
+            state = "normal" if (enabled and not self._yt_sync_testing) else "disabled"
+            self.btn_test_yt_sync.configure(state=state)
+
+    def _is_parent_withdrawn(self) -> bool:
+        """Return True if the parent root is withdrawn (e.g. headless unit tests)."""
+        try:
+            parent = getattr(self, "parent", None)
+            if parent is not None:
+                if hasattr(parent, "state"):
+                    return parent.state() == "withdrawn"
+                return parent.winfo_toplevel().state() == "withdrawn"
+        except Exception:
+            pass
+        return bool(getattr(self, "_parent_withdrawn", False))
+
+    def _on_test_youtube_sync(self) -> None:
+        """Run non-destructive YouTube sync capability probe on a daemon thread."""
+        if self._yt_sync_testing:
+            return
+
+        self._yt_sync_test_seq += 1
+        seq = self._yt_sync_test_seq
+
+        if hasattr(self, "cookie_var"):
+            cookie_path = self.cookie_var.get().strip()
+        else:
+            cookie_path = str(self.settings.get("advanced", "cookie_file", default="") or "").strip()
+
+        privacy_enabled = (
+            bool(self._privacy_enabled_getter())
+            if callable(self._privacy_enabled_getter)
+            else False
+        )
+
+        self._yt_sync_testing = True
+        if hasattr(self, "btn_test_yt_sync") and self.btn_test_yt_sync.winfo_exists():
+            self.btn_test_yt_sync.configure(state="disabled")
+        if hasattr(self, "lbl_yt_sync_status") and self.lbl_yt_sync_status.winfo_exists():
+            self.lbl_yt_sync_status.configure(text="⏳ Đang kiểm tra kết nối đồng bộ YouTube...")
+
+        def _worker() -> None:
+            res = None
+            err: Optional[Exception] = None
+            try:
+                from main.youtube_sync import test_sync_capabilities
+
+                res = test_sync_capabilities(
+                    cookie_file=cookie_path,
+                    privacy_enabled=privacy_enabled,
+                )
+            except Exception as exc:
+                err = exc
+
+            try:
+                if hasattr(self, "top"):
+                    self.top.after(0, lambda: self._on_youtube_sync_test_done(seq, res, err))
+            except (tk.TclError, RuntimeError):
+                pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_youtube_sync_test_done(self, seq: int, result: Any, error: Optional[Exception]) -> None:
+        """Apply YouTube sync diagnostic probe result safely on the UI thread."""
+        try:
+            if not hasattr(self, "top") or not self.top.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        if seq != self._yt_sync_test_seq:
+            return
+
+        self._yt_sync_testing = False
+        if hasattr(self, "btn_test_yt_sync") and self.btn_test_yt_sync.winfo_exists():
+            state = "normal" if bool(self.youtube_sync_var.get()) else "disabled"
+            self.btn_test_yt_sync.configure(state=state)
+
+        if error is not None or result is None:
+            err_summary = (
+                f"❌ Lỗi kiểm tra đồng bộ YouTube: {error}"
+                if error
+                else "❌ Không thể kiểm tra đồng bộ YouTube."
+            )
+            err_detail = str(error) if error else ""
+            if hasattr(self, "lbl_yt_sync_status") and self.lbl_yt_sync_status.winfo_exists():
+                self.lbl_yt_sync_status.configure(text=err_summary)
+            if not self._is_parent_withdrawn():
+                msg = f"{err_summary}\n\n{err_detail}".strip()
+                messagebox.showerror("Kiểm tra đồng bộ YouTube", msg, parent=self.top)
+            return
+
+        summary = str(getattr(result, "summary", "") or "")
+        detail = str(getattr(result, "detail", "") or "")
+        mode = str(getattr(result, "mode", None) or getattr(result, "status", "") or "")
+
+        if hasattr(self, "lbl_yt_sync_status") and self.lbl_yt_sync_status.winfo_exists():
+            self.lbl_yt_sync_status.configure(text=summary)
+
+        if not self._is_parent_withdrawn():
+            body = f"{summary}\n\n{detail}" if detail else summary
+            if mode == "two_way":
+                messagebox.showinfo("Kiểm tra đồng bộ YouTube", body, parent=self.top)
+            elif mode in ("one_way_outbound", "one_way_inbound", "history_paused"):
+                messagebox.showwarning("Kiểm tra đồng bộ YouTube", body, parent=self.top)
+            else:
+                messagebox.showerror("Kiểm tra đồng bộ YouTube", body, parent=self.top)
 
     def _on_install_ffmpeg_clicked(self) -> None:
         """Launch FFmpeg setup and management dialog."""
@@ -2253,6 +2468,7 @@ class SettingsDialog:
 
     def destroy(self) -> None:
         """Cleanly cancel all dialog-owned timers and destroy the Settings dialog window."""
+        self._yt_sync_test_seq = getattr(self, "_yt_sync_test_seq", 0) + 1
         for attr in ("_preview_timer", "_osd_timer", "_wheel_timer_general", "_wheel_timer_network", "_sys_info_timer"):
             timer = getattr(self, attr, None)
             if timer is not None:
@@ -2554,19 +2770,19 @@ class SettingsDialog:
         if path:
             self.cookie_var.set(path)
 
-    def _open_cookie_guide(self) -> None:
-        """Open the local cookies guide HTML in default web browser."""
+    def _open_local_doc(self, filename: str, missing_msg: str) -> None:
+        """Open a bundled local HTML documentation page in the default web browser."""
         from pathlib import Path
         import webbrowser
 
         candidates = [
-            Path(__file__).resolve().parent.parent / "docs" / "cookies_guide.html",
-            Path(__file__).resolve().parent / "docs" / "cookies_guide.html",
+            Path(__file__).resolve().parent.parent / "docs" / filename,
+            Path(__file__).resolve().parent / "docs" / filename,
         ]
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
-            candidates.append(Path(meipass) / "docs" / "cookies_guide.html")
-            candidates.append(Path(meipass) / "main" / "docs" / "cookies_guide.html")
+            candidates.append(Path(meipass) / "docs" / filename)
+            candidates.append(Path(meipass) / "main" / "docs" / filename)
 
         guide_path = next((p for p in candidates if p.is_file()), None)
         if guide_path:
@@ -2574,12 +2790,28 @@ class SettingsDialog:
                 webbrowser.open(guide_path.as_uri())
             except Exception:
                 webbrowser.open(str(guide_path))
-        else:
+        elif not SettingsDialog._is_parent_withdrawn(self):
             messagebox.showwarning(
                 "Không tìm thấy hướng dẫn",
-                "Không tìm thấy file hướng dẫn cookies_guide.html trong thư mục ứng dụng.",
+                missing_msg,
                 parent=self.top,
             )
+
+    def _open_cookie_guide(self) -> None:
+        """Open the local cookies guide HTML in default web browser."""
+        SettingsDialog._open_local_doc(
+            self,
+            "cookies_guide.html",
+            "Không tìm thấy file hướng dẫn cookies_guide.html trong thư mục ứng dụng.",
+        )
+
+    def _open_youtube_sync_guide(self) -> None:
+        """Open the local YouTube 2-way watch sync HTML guide in default web browser."""
+        SettingsDialog._open_local_doc(
+            self,
+            "youtube_sync_guide.html",
+            "Không tìm thấy file hướng dẫn youtube_sync_guide.html trong thư mục ứng dụng.",
+        )
 
     def _browse_download_dir(self) -> None:
         path = filedialog.askdirectory(
@@ -4087,6 +4319,7 @@ class SettingsDialog:
             self.settings.set("ui", "seek_short", int(self.seek_short_var.get()))
             self.settings.set("ui", "seek_long", int(self.seek_long_var.get()))
             self.settings.set("playback", "resume_playback", self.resume_playback_var.get())
+            self.settings.set("playback", "youtube_watch_sync", bool(self.youtube_sync_var.get()))
             self.settings.set("advanced", "cookie_file", self.cookie_var.get().strip())
             self.settings.set("download", "download_dir", self.download_dir_var.get().strip())
             self.settings.set("download", "always_ask", self.always_ask_download_var.get())
@@ -4211,9 +4444,18 @@ class SettingsDialog:
             old_theme = self.settings.get("ui", "theme", default="system")
             self.settings.set("ui", "theme", new_theme)
 
-            # Apply immediate theme change if modified
-            if new_theme != old_theme:
-                self.theme.apply_theme(new_theme)
+            selected_style_label = getattr(self, "theme_style_var", None)
+            new_style = (
+                self._style_label_to_id.get(selected_style_label.get(), "classic")
+                if selected_style_label is not None and hasattr(self, "_style_label_to_id")
+                else self.settings.get("ui", "theme_style", default="classic")
+            )
+            old_style = self.settings.get("ui", "theme_style", default="classic")
+            self.settings.set("ui", "theme_style", new_style)
+
+            # Apply immediate theme/style change if modified (No-Op Guard §1.6.1)
+            if new_theme != old_theme or new_style != old_style:
+                self.theme.apply_theme(new_theme, style=new_style)
 
             # Apply immediate topmost change
             self.top.master.attributes("-topmost", self.always_top_var.get())

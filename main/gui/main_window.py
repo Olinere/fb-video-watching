@@ -108,6 +108,9 @@ class MainWindow:
         on_bulk_import_queue: Optional[Callable[[list], None]] = None,
         on_bulk_replace_and_play: Optional[Callable[[list], None]] = None,
         on_queue_persist_toggle: Optional[Callable[[bool], None]] = None,
+        on_copy_url_at_time: Optional[Callable[[], None]] = None,
+        on_open_in_browser_at_time: Optional[Callable[[], None]] = None,
+        on_youtube_history_request: Optional[Callable[[], None]] = None,
     ):
         self.root = root
         self.settings = settings_mgr
@@ -143,6 +146,12 @@ class MainWindow:
         self.on_bulk_import_queue = on_bulk_import_queue
         self.on_bulk_replace_and_play = on_bulk_replace_and_play
         self.on_queue_persist_toggle = on_queue_persist_toggle
+        self.on_copy_url_at_time = on_copy_url_at_time
+        self.on_open_in_browser_at_time = on_open_in_browser_at_time
+        self.on_youtube_history_request = on_youtube_history_request
+        self._resolve_collection_fn: Optional[Callable[[str], Any]] = None
+        self._executor: Optional[Any] = None
+        self._privacy_enabled = False
         self._chapters: list[dict] = []
         self._chapters_visible = False
         self._chapters_expanded_width = 0
@@ -298,6 +307,12 @@ class MainWindow:
                 self.pip_progress_overlay.destroy()
             except Exception:
                 pass
+        if hasattr(self, "_style_renderer") and self._style_renderer is not None:
+            try:
+                self._style_renderer.cleanup()
+            except Exception:
+                pass
+            self._style_renderer = None
 
         if hasattr(self, "devlog_panel") and self.devlog_panel:
             try:
@@ -398,6 +413,10 @@ class MainWindow:
         for w in (self.main_container, self.top_wrapper, self.bottom_wrapper):
             w.bind("<Motion>", self._on_fs_mouse_motion, add="+")
 
+        # Apply active UI style strategy (e.g. 'classic' or 'glass')
+        self._style_renderer = None
+        self.apply_theme()
+
     def _open_ffmpeg_dialog(self) -> None:
         """Open portable FFmpeg setup and management dialog."""
         import logging
@@ -418,7 +437,8 @@ class MainWindow:
     def _build_menu_bar(self) -> None:
         """Construct themed, cohesive Menu Bar in modern desktop media player style."""
         colors = self.theme.PALETTES.get(self.theme.current_theme, self.theme.PALETTES["dark"])
-        self.menu_bar = ThemedMenuBar(self.root, colors)
+        style_spec = self.theme.get_style_spec() if hasattr(self.theme, "get_style_spec") else None
+        self.menu_bar = ThemedMenuBar(self.root, colors, style_spec=style_spec)
         self.menu_bar.pack(side=tk.TOP, fill=tk.X)
 
         # 1. Menu Tập tin (File / Media)
@@ -437,6 +457,11 @@ class MainWindow:
             label="📜 Lịch sử xem video...",
             accelerator="Ctrl+H",
             command=self._on_history_clicked,
+        )
+        self.menu_file.add_command(
+            label="📺 Xem YTB (Lịch sử YouTube)...",
+            accelerator="Ctrl+Shift+Y",
+            command=self._on_youtube_history_clicked,
         )
         self.menu_file.add_separator()
         self.menu_file.add_command(
@@ -591,10 +616,11 @@ class MainWindow:
         self.url_bar.pack(fill=tk.BOTH, expand=True)
         bar = self.url_bar
 
-        lbl = ttk.Label(bar, text="🔗 URL Video:")
-        lbl.pack(side=tk.LEFT, padx=(0, 6))
+        self.lbl_url_prefix = ttk.Label(bar, text="🔗 URL Video:")
+        self.lbl_url_prefix.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.url_entry = ttk.Entry(bar, font=("Segoe UI", 9))
+        self.url_var = tk.StringVar()
+        self.url_entry = ttk.Entry(bar, textvariable=self.url_var, font=("Segoe UI", 9))
         self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
         self.url_entry.bind("<Return>", lambda e: self._on_play_click())
         self.url_entry.bind("<Escape>", lambda e: self.root.focus_set())
@@ -607,12 +633,12 @@ class MainWindow:
         )
         self.btn_play.pack(side=tk.LEFT, padx=(0, 4))
 
-        self.btn_paste_play = ttk.Button(
+        self.btn_youtube_history = ttk.Button(
             bar,
-            text="📋 Dán & Phát",
-            command=self._on_paste_and_play,
+            text="📺 Xem YTB",
+            command=self._on_youtube_history_clicked,
         )
-        self.btn_paste_play.pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_youtube_history.pack(side=tk.LEFT, padx=(0, 4))
 
         self.btn_add_queue = ttk.Button(
             bar,
@@ -653,6 +679,7 @@ class MainWindow:
         self.privacy_badge = ttk.Label(bar, text="🔒 PRIVATE SESSION")
 
         # Keep widget attributes for backward compatibility with existing tests
+        self.btn_paste_play = ttk.Button(bar, text="📋 Dán & Phát", command=self._on_paste_and_play)
         self.btn_open_file = ttk.Button(bar, text="📁 Mở file", command=self._on_open_file_clicked)
         self.btn_history = ttk.Button(bar, text="📜 Lịch sử", command=self._on_history_clicked)
         self.btn_chapters = ttk.Button(bar, text="☰ Mục lục", state=tk.DISABLED, command=self.toggle_chapters)
@@ -917,15 +944,17 @@ class MainWindow:
         vol_container.pack(side=tk.LEFT, padx=(0, 10))
 
         default_vol = self.settings.get("audio", "default_volume", default=80)
+        self.volume_var = tk.DoubleVar(value=default_vol)
         self.volume_scale = ttk.Scale(
             vol_container,
             from_=0,
             to=150,
             length=110,
             orient=tk.HORIZONTAL,
-            value=default_vol,
+            variable=self.volume_var,
             command=self._on_volume_slide,
         )
+        self.volume_var.trace_add("write", self._on_volume_var_changed)
         self.volume_scale.pack(side=tk.TOP)
 
         self.lbl_volume = ttk.Label(
@@ -992,8 +1021,8 @@ class MainWindow:
             theme_mgr=getattr(self, "theme", None),
         )
 
-        btn_jump = ttk.Button(jump_frame, text="→ Nhảy", width=8, command=self._on_jump_click)
-        btn_jump.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_jump = ttk.Button(jump_frame, text="→ Nhảy", width=8, command=self._on_jump_click)
+        self.btn_jump.pack(side=tk.LEFT, padx=(0, 12))
 
         # Devlog Checkbox on the right (hidden by default unless dev mode unlocked)
         self.devlog_var = tk.BooleanVar(value=False)
@@ -1033,6 +1062,7 @@ class MainWindow:
                 )
             except Exception:
                 pass
+        self._notify_glass_shell("sync_dev_mode", True)
         self.show_osd_message("🛠 Đã mở khóa chế độ nhà phát triển (Devlog).")
 
     def _expand_window_width(self, delta_w: int) -> int:
@@ -1086,11 +1116,13 @@ class MainWindow:
         else:
             self.devlog_panel.hide()
             self._repack_right_panels()
+        self._notify_glass_shell("sync_devlog_state", bool(self.devlog_var.get()))
 
     def _on_devlog_visibility_changed(self, is_visible: bool) -> None:
         """Sync Devlog checkbox when the detached window is closed."""
         self.devlog_var.set(is_visible)
         self._repack_right_panels()
+        self._notify_glass_shell("sync_devlog_state", bool(is_visible))
 
     def _on_devlog_dock_changed(self, is_detached: bool) -> None:
         """Handle Devlog detachment/docking to keep main window geometry aligned."""
@@ -1142,9 +1174,11 @@ class MainWindow:
             "toggle_loop": lambda e: self._on_loop_click(),
             "toggle_ab_repeat": lambda e: self._on_ab_repeat_click(),
             "history": lambda e: self._on_history_clicked(),
+            "youtube_history": lambda e: self._on_youtube_history_clicked(),
             "open_file": lambda e: self._on_open_file_clicked(),
             "download": lambda e: self._on_download_clicked(),
             "paste_and_play": lambda e: self._on_paste_and_play(),
+            "copy_url_at_time": lambda e: self._on_copy_url_at_time(),
             "settings": lambda e: self.open_settings_dialog(),
             "devlog": lambda e: self.toggle_devlog(),
             "queue": lambda e: self.toggle_queue(),
@@ -1173,7 +1207,9 @@ class MainWindow:
             if not hotkey_str:
                 continue
             sequences = hotkey_to_tk_sequences(hotkey_str)
-            allow_in_entry = action_id in ("history", "open_file", "settings", "devlog", "download", "paste_and_play")
+            allow_in_entry = action_id in (
+                "history", "youtube_history", "open_file", "settings", "devlog", "download", "paste_and_play"
+            )
             for seq in sequences:
                 if seq == "<space>":
                     has_space_bound = True
@@ -1669,6 +1705,11 @@ class MainWindow:
         if self.on_history_request:
             self.on_history_request()
 
+    def _on_youtube_history_clicked(self) -> None:
+        """Open YouTube watch history ("Xem YTB") dialog."""
+        if self.on_youtube_history_request:
+            self.on_youtube_history_request()
+
     def _on_download_clicked(self, audio_only: Optional[bool] = None) -> None:
         """Request download of active video."""
         if self.on_download_request:
@@ -1676,6 +1717,16 @@ class MainWindow:
                 self.on_download_request(audio_only=audio_only)
             except TypeError:
                 self.on_download_request()
+
+    def _on_copy_url_at_time(self) -> None:
+        """Copy current video URL with timestamp (&t=) if callback is configured."""
+        if self.on_copy_url_at_time:
+            self.on_copy_url_at_time()
+
+    def _on_open_in_browser_at_time(self) -> None:
+        """Open current video in default browser at current timestamp if callback is configured."""
+        if self.on_open_in_browser_at_time:
+            self.on_open_in_browser_at_time()
 
     def _on_load_subtitle_clicked(self) -> None:
         """Prompt user to choose a subtitle file, validate format, and attach to active player."""
@@ -1866,10 +1917,12 @@ class MainWindow:
 
     def set_privacy_state(self, enabled: bool) -> None:
         """Show a clear runtime-only privacy indicator."""
+        self._privacy_enabled = bool(enabled)
         if enabled:
             self.privacy_badge.pack(side=tk.RIGHT, padx=(6, 4))
         else:
             self.privacy_badge.pack_forget()
+        self._notify_glass_shell("sync_privacy_state", bool(enabled))
 
     def _on_privacy_toggle(self) -> None:
         if self.on_privacy_toggle:
@@ -2270,7 +2323,7 @@ class MainWindow:
         return "\n".join(lines) if lines else None
 
     def open_bulk_import_dialog(self, initial_text: str = "") -> None:
-        """Open Bulk Import Dialog for parsing multi-video lists from text."""
+        """Open Bulk Import Dialog for parsing multi-video lists and playlists from text."""
         from main.bulk_import_dialog import BulkImportDialog
         BulkImportDialog(
             parent=self.root,
@@ -2278,6 +2331,8 @@ class MainWindow:
             on_import_to_queue=self.on_bulk_import_queue or (lambda items: None),
             on_replace_and_play=self.on_bulk_replace_and_play or (lambda items: None),
             initial_text=initial_text,
+            resolve_collection_fn=getattr(self, "_resolve_collection_fn", None),
+            executor=getattr(self, "_executor", None),
         )
 
     def _copy_queue_url(self, url: str) -> None:
@@ -2352,6 +2407,7 @@ class MainWindow:
                 self.btn_loop.configure(text="🔁 Bật", style="Accent.TButton")
             else:
                 self.btn_loop.configure(text="🔁 Lặp", style="TButton")
+        self._notify_glass_shell("sync_loop_state", enabled)
 
     def set_ab_repeat_state(self, state_str: str, time_a_ms: int = 0, time_b_ms: int = 0) -> None:
         """Update visual state of the A-B Repeat button ('A', 'AB', or 'OFF')."""
@@ -2363,11 +2419,13 @@ class MainWindow:
                 self.btn_ab_repeat.configure(text="[A-B: ON]", style="Accent.TButton")
             else:
                 self.btn_ab_repeat.configure(text="A-B", style="TButton")
+        self._notify_glass_shell("sync_ab_state", state_str)
 
     def _on_speed_selected(self, event=None) -> None:
         val_str = self.speed_var.get().replace("x", "")
         try:
             rate = float(val_str)
+            self._notify_glass_shell("sync_speed", self.speed_var.get())
             self.on_rate_change(rate)
         except ValueError:
             pass
@@ -2444,6 +2502,7 @@ class MainWindow:
     def set_play_pause_button_state(self, is_playing: bool) -> None:
         """Update toggle button glyph."""
         self.btn_toggle.configure(text="⏸" if is_playing else "▶")
+        self._notify_glass_shell("sync_playing_state", is_playing)
 
     def set_mute_button_state(self, is_muted: bool) -> None:
         """Update volume button glyph and percentage label."""
@@ -2453,10 +2512,12 @@ class MainWindow:
         else:
             vol = int(self.volume_scale.get())
             self.lbl_volume.configure(text=f"{vol}%")
+        self._notify_glass_shell("sync_mute_state", is_muted)
 
     def set_status(self, text: str) -> None:
         """Update status line."""
         self.lbl_status.configure(text=text)
+        self._notify_glass_shell("sync_status", text)
 
     def _on_seek_preview(self, target_ms: int) -> None:
         """Update time label and display preview OSD when user moves/drags the seek bar."""
@@ -2493,6 +2554,7 @@ class MainWindow:
         if time_str != self._last_time_str:
             self._last_time_str = time_str
             self.lbl_time.configure(text=time_str)
+        self._notify_glass_shell("sync_progress", current_ms, duration_ms, cur_str, dur_str)
 
         # Update mini progress bar in PiP mode
         if self._is_pip:
@@ -2545,23 +2607,39 @@ class MainWindow:
         self._fs_prev_state = self.root.state()
 
         # Detect the monitor where the window is currently located
-        from main.platform_utils import get_monitor_bounds_for_window, apply_fullscreen_on_monitor
+        from main.platform_utils import (
+            get_monitor_bounds_for_window,
+            apply_fullscreen_on_monitor,
+            set_windows_rounded_corners,
+        )
         mon_bounds = get_monitor_bounds_for_window(self.root)
+
+        # Windows Tk bug: -fullscreen True on a 'zoomed' window can leave taskbar/frame visible.
+        # Normalize first before entering true borderless fullscreen.
+        if self._fs_prev_state == "zoomed":
+            try:
+                self.root.state("normal")
+                self.root.update_idletasks()
+            except Exception:
+                pass
+
+        # Disable rounded corners in fullscreen so video fills 100% edge-to-edge
+        set_windows_rounded_corners(self.root, rounded=False)
 
         # Enter borderless OS fullscreen
         self.root.attributes("-fullscreen", True)
 
         # Ensure window stays on the current monitor via native Win32 SetWindowPos
-        # (root.geometry() is ignored by Tkinter on Windows when -fullscreen is active)
         if mon_bounds:
             apply_fullscreen_on_monitor(self.root, mon_bounds)
 
         self.root.update_idletasks()
         self.btn_fs.configure(text="⛶ Thoát toàn màn hình")
+        self._notify_glass_shell("sync_fullscreen_state", True)
 
         # Cache actual visible heights before switching layout
-        self._fs_cached_top_h = max(42, self.top_wrapper.winfo_height())
-        self._fs_cached_bot_h = max(76, self.bottom_wrapper.winfo_height())
+        self._fs_cached_top_h = max(42, self.top_wrapper.winfo_height(), self.top_wrapper.winfo_reqheight())
+        self._fs_cached_bot_h = max(76, self.bottom_wrapper.winfo_height(), self.bottom_wrapper.winfo_reqheight())
 
         # --- Switch to overlay layout (Video fills 100% of window, bars float on top) ---
         # 1. Remove bars from pack flow so content_area (video) occupies full screen
@@ -2569,10 +2647,12 @@ class MainWindow:
         self.bottom_wrapper.pack_forget()
 
         # 2. Inner widgets fill wrappers completely
-        self.url_bar.pack_forget()
-        self.bottom_inner.pack_forget()
-        self.url_bar.place(x=0, y=0, relwidth=1.0, height=self._fs_cached_top_h)
-        self.bottom_inner.place(x=0, y=0, relwidth=1.0, height=self._fs_cached_bot_h)
+        top_inner = self._active_top_bar()
+        bot_inner = self._active_bottom_bar()
+        top_inner.pack_forget()
+        bot_inner.pack_forget()
+        top_inner.place(x=0, y=0, relwidth=1.0, height=self._fs_cached_top_h)
+        bot_inner.place(x=0, y=0, relwidth=1.0, height=self._fs_cached_bot_h)
 
         # 3. Place bars as overlays on top of video — initially visible
         win_h = self.root.winfo_height()
@@ -2638,22 +2718,28 @@ class MainWindow:
 
         self.btn_fs.configure(text="⛶ Toàn màn hình")
 
-        # Re-apply native dark titlebar if in dark theme
+        # Re-apply native dark titlebar & rounded corners if in Glass theme
         is_dark = (self.theme.current_theme == "dark")
         set_windows_dark_titlebar(self.root, dark=is_dark)
+        if hasattr(self.theme, "get_style") and self.theme.get_style() == "glass":
+            from main.platform_utils import set_windows_rounded_corners
+            set_windows_rounded_corners(self.root, rounded=True)
+        self._notify_glass_shell("sync_fullscreen_state", False)
 
-        if hasattr(self, "menu_bar") and self.menu_bar:
+        if hasattr(self, "menu_bar") and self.menu_bar and not self._is_glass_active():
             self.menu_bar.pack(side=tk.TOP, fill=tk.X, before=self.main_container)
 
         # Restore normal toolbars layout without place offsets
+        top_inner = self._active_top_bar()
+        bot_inner = self._active_bottom_bar()
         self.top_wrapper.place_forget()
         self.bottom_wrapper.place_forget()
-        self.url_bar.place_forget()
-        self.bottom_inner.place_forget()
+        top_inner.place_forget()
+        bot_inner.place_forget()
         self.top_wrapper.pack_propagate(True)
         self.bottom_wrapper.pack_propagate(True)
-        self.url_bar.pack(fill=tk.BOTH, expand=True)
-        self.bottom_inner.pack(fill=tk.BOTH, expand=True)
+        top_inner.pack(fill=tk.BOTH, expand=True)
+        bot_inner.pack(fill=tk.BOTH, expand=True)
         self.content_area.pack_forget()
         self.top_wrapper.pack(side=tk.TOP, fill=tk.X)
         self.bottom_wrapper.pack(side=tk.BOTTOM, fill=tk.X)
@@ -2684,9 +2770,13 @@ class MainWindow:
         if not self._is_fullscreen:
             return
 
-        # Do not hide if user is actively typing in entry
+        # Do not hide if user is actively typing in entry or browsing a Glass popover
         focused = self.root.focus_get()
         if isinstance(focused, (tk.Entry, ttk.Entry, tk.Text)):
+            self._fs_schedule_autohide(1500)
+            return
+        glass_shell = self._get_glass_shell()
+        if glass_shell is not None and glass_shell.has_active_popover:
             self._fs_schedule_autohide(1500)
             return
 
@@ -2807,12 +2897,14 @@ class MainWindow:
         self._fs_anim_direction = "showing" if show else "hiding"
 
         # Ensure wrappers are placed in overlay mode
+        top_inner = self._active_top_bar()
+        bot_inner = self._active_bottom_bar()
         if not self.top_wrapper.winfo_manager():
             self.top_wrapper.place(x=0, y=-top_h, relwidth=1.0, height=top_h)
-            self.url_bar.place(x=0, y=0, relwidth=1.0, height=top_h)
+            top_inner.place(x=0, y=0, relwidth=1.0, height=top_h)
         if not self.bottom_wrapper.winfo_manager():
             self.bottom_wrapper.place(x=0, y=win_h, relwidth=1.0, height=bot_h)
-            self.bottom_inner.place(x=0, y=0, relwidth=1.0, height=bot_h)
+            bot_inner.place(x=0, y=0, relwidth=1.0, height=bot_h)
         self.top_wrapper.lift()
         self.bottom_wrapper.lift()
 
@@ -3365,6 +3457,16 @@ class MainWindow:
             label="💬 Nạp phụ đề...",
             command=self._on_load_subtitle_clicked,
         )
+        self.context_menu.add_separator()
+        self.context_menu.add_command(
+            label="🔗 Sao chép link tại mốc hiện tại (&t=)",
+            command=self._on_copy_url_at_time,
+            accelerator=_get_acc("copy_url_at_time", "Ctrl+Shift+C"),
+        )
+        self.context_menu.add_command(
+            label="🌐 Mở trên trình duyệt tại mốc này",
+            command=self._on_open_in_browser_at_time,
+        )
 
         self.context_menu.add_separator()
         self.context_menu.add_command(
@@ -3504,7 +3606,7 @@ class MainWindow:
             is_dark = (self.theme.current_theme == "dark")
             set_windows_dark_titlebar(self.root, dark=is_dark)
 
-            if hasattr(self, "menu_bar") and self.menu_bar:
+            if hasattr(self, "menu_bar") and self.menu_bar and not self._is_glass_active():
                 self.menu_bar.pack(side=tk.TOP, fill=tk.X, before=self.main_container)
 
             # 6. Restore toolbars in proper layout order
@@ -3601,15 +3703,73 @@ class MainWindow:
             initial_tab=initial_tab,
             on_dev_mode_unlocked=self.enable_dev_mode,
             on_osd_message=self.show_osd_message,
+            privacy_enabled_getter=getattr(self, "_privacy_enabled_getter", None)
+            or (lambda: getattr(self, "_privacy_enabled", False)),
         )
         self._settings_dialog.top.bind("<Destroy>", _on_dialog_destroy, add="+")
 
+    def _get_glass_shell(self):
+        renderer = getattr(self, "_style_renderer", None)
+        shell = getattr(renderer, "shell", None) if renderer is not None else None
+        return shell if (shell is not None and shell.is_mounted) else None
+
+    def _is_glass_active(self) -> bool:
+        return self._get_glass_shell() is not None
+
+    def _active_top_bar(self) -> tk.Widget:
+        shell = self._get_glass_shell()
+        if shell is not None and shell.header_bar is not None:
+            return shell.header_bar
+        return self.url_bar
+
+    def _active_bottom_bar(self) -> tk.Widget:
+        shell = self._get_glass_shell()
+        if shell is not None and shell.media_dock is not None:
+            return shell.media_dock
+        return self.bottom_inner
+
+    def _notify_glass_shell(self, method_name: str, *args) -> None:
+        shell = self._get_glass_shell()
+        if shell is None:
+            return
+        fn = getattr(shell, method_name, None)
+        if callable(fn):
+            try:
+                fn(*args)
+            except Exception:
+                pass
+
+    def _on_volume_var_changed(self, *_args) -> None:
+        try:
+            vol = int(round(float(self.volume_var.get())))
+        except Exception:
+            return
+        self._notify_glass_shell("sync_volume", vol)
+
     def apply_theme(self) -> None:
-        """Dynamically update themed widgets on theme change."""
-        palette = self.theme.PALETTES.get(self.theme.current_theme, self.theme.PALETTES["dark"])
+        """Dynamically update themed widgets and active UI style strategy."""
+        from main.gui.style_renderer import create_style_renderer
+
+        palette = (
+            self.theme.get_palette()
+            if hasattr(self.theme, "get_palette")
+            else self.theme.PALETTES.get(self.theme.current_theme, self.theme.PALETTES["dark"])
+        )
+        style_spec = self.theme.get_style_spec() if hasattr(self.theme, "get_style_spec") else None
+        style_id = style_spec.id if style_spec is not None else "classic"
+
         if hasattr(self, "menu_bar") and self.menu_bar and hasattr(self.menu_bar, "apply_theme"):
-            self.menu_bar.apply_theme(palette)
+            self.menu_bar.apply_theme(palette, style_spec=style_spec)
             if hasattr(self, "_dl_menu") and self._dl_menu:
                 self.menu_bar.style_menu(self._dl_menu)
             if hasattr(self, "context_menu") and self.context_menu:
                 self.menu_bar.style_menu(self.context_menu)
+
+        if style_spec is not None:
+            current_renderer = getattr(self, "_style_renderer", None)
+            if current_renderer is None or current_renderer.style_id != style_id:
+                if current_renderer is not None:
+                    current_renderer.cleanup()
+                current_renderer = create_style_renderer(style_id)
+                self._style_renderer = current_renderer
+            current_renderer.apply_main_window(self, palette, style_spec)

@@ -112,6 +112,26 @@ def _prepare_hls_master_manifest(master_url: str, max_height: int = 1080, timeou
         return None
 
 
+_UNAVAILABLE_PLAYLIST_TITLES = frozenset({
+    "[deleted video]",
+    "[private video]",
+    "deleted video",
+    "private video",
+})
+_PERSONAL_PLAYLIST_IDS = frozenset({"WL", "LL"})
+
+
+def _is_unavailable_playlist_entry(raw: Dict[str, Any]) -> bool:
+    """Detect yt-dlp flat playlist placeholders for deleted/private videos."""
+    raw_title = str(raw.get("title") or "").strip().lower()
+    if raw_title in _UNAVAILABLE_PLAYLIST_TITLES:
+        return True
+    avail = str(raw.get("availability") or "").strip().lower()
+    if avail in ("private", "needs_auth") and raw.get("duration") is None:
+        return True
+    return False
+
+
 class YouTubeExtractor(BaseExtractor):
     """Dedicated extractor for YouTube videos."""
 
@@ -148,7 +168,7 @@ class YouTubeExtractor(BaseExtractor):
             raise ResolverError("Thư viện yt-dlp chưa được cài đặt.") from exc
 
         page_size = max(1, min(int(max_entries), MAX_COLLECTION_ENTRIES))
-        opts: Dict[str, Any] = {
+        base_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "extract_flat": True,
@@ -160,53 +180,122 @@ class YouTubeExtractor(BaseExtractor):
         }
         js_runtimes = get_js_runtimes()
         if js_runtimes:
-            opts["js_runtimes"] = js_runtimes
-        opts["remote_components"] = ["ejs:github"]
+            base_opts["js_runtimes"] = js_runtimes
+        base_opts["remote_components"] = ["ejs:github"]
 
-        with isolated_cookie_file(cookie_file) as safe_cookie:
-            if safe_cookie:
-                opts["cookiefile"] = safe_cookie
+        # In-App Proxy integration
+        try:
+            from main.network import NetworkManager
+            proxy_url = NetworkManager.get_instance().get_proxy_url()
+            if proxy_url:
+                base_opts["proxy"] = proxy_url
+        except Exception:
+            pass
+
+        # Determine if this is an inherently personal playlist (WL = Watch Later, LL = Liked)
+        list_id = ""
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            list_id = (qs.get("list") or [""])[0].strip().upper()
+        except Exception:
+            pass
+        requires_cookie_first = bool(cookie_file and list_id in _PERSONAL_PLAYLIST_IDS)
+
+        def _run_flat(use_cookie: bool) -> Optional[Dict[str, Any]]:
+            opts = dict(base_opts)
+            if use_cookie and cookie_file:
+                with isolated_cookie_file(cookie_file) as safe_cookie:
+                    if not safe_cookie:
+                        if not requires_cookie_first:
+                            return None
+                    else:
+                        opts["cookiefile"] = safe_cookie
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        return ydl.extract_info(url, download=False)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+
+        def _parse_entries(info: Dict[str, Any]) -> Tuple[List[CollectionEntry], bool, int]:
+            raw_list = info.get("entries") or []
+            parsed_entries: List[CollectionEntry] = []
+            more = False
+            skipped = 0
+            for raw in raw_list:
+                if len(parsed_entries) >= page_size:
+                    more = True
+                    break
+                if not isinstance(raw, dict):
+                    continue
+                if _is_unavailable_playlist_entry(raw):
+                    skipped += 1
+                    continue
+                content_id = str(raw.get("id") or "").strip() or None
+                source_url = raw.get("webpage_url") or raw.get("original_url") or raw.get("url")
+                if source_url and not str(source_url).startswith(("http://", "https://")):
+                    if content_id:
+                        source_url = f"https://www.youtube.com/watch?v={content_id}"
+                    else:
+                        source_url = None
+                if not source_url and content_id:
+                    source_url = f"https://www.youtube.com/watch?v={content_id}"
+                if not source_url:
+                    continue
+                duration = raw.get("duration")
+                duration_ms = None
+                try:
+                    duration_ms = max(0, int(float(duration) * 1000)) if duration is not None else None
+                except (TypeError, ValueError):
+                    pass
+                parsed_entries.append(CollectionEntry(
+                    source_url=str(source_url),
+                    content_id=content_id,
+                    title=str(raw.get("title") or content_id or "YouTube Video"),
+                    thumbnail_url=None,
+                    duration_ms=duration_ms,
+                    source_name="youtube",
+                ))
+            return parsed_entries, more, skipped
+
+        # Public-First -> Cookie Fallback strategy (immune to rotated cookies on public playlists)
+        info_dict: Optional[Dict[str, Any]] = None
+        first_err: Optional[Exception] = None
+        entries: List[CollectionEntry] = []
+        has_more = False
+        skipped_unavailable = 0
+
+        try:
+            info_dict = _run_flat(use_cookie=requires_cookie_first)
+            if isinstance(info_dict, dict):
+                entries, has_more, skipped_unavailable = _parse_entries(info_dict)
+        except Exception as exc:
+            first_err = exc
+
+        if (not entries) and cookie_file and not requires_cookie_first:
+            logger.debug("Public playlist fetch returned empty/failed; retrying with cookies.txt")
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info_dict = ydl.extract_info(url, download=False)
-            except Exception as exc:
-                raise ResolverError(f"Không thể đọc playlist YouTube: {exc}") from exc
+                retry_info = _run_flat(use_cookie=True)
+                if isinstance(retry_info, dict):
+                    retry_entries, retry_more, retry_skipped = _parse_entries(retry_info)
+                    if retry_entries or not info_dict:
+                        info_dict = retry_info
+                        entries = retry_entries
+                        has_more = retry_more
+                        skipped_unavailable = retry_skipped
+                        first_err = None
+            except Exception as retry_exc:
+                if first_err is None:
+                    first_err = retry_exc
+
+        if first_err is not None and not entries:
+            raise ResolverError(f"Không thể đọc playlist YouTube: {first_err}") from first_err
 
         if not info_dict or not isinstance(info_dict, dict):
             raise VideoNotFoundError("Playlist YouTube không có dữ liệu.")
 
-        raw_entries = info_dict.get("entries") or []
-        entries: list[CollectionEntry] = []
-        has_more = False
-        for raw in raw_entries:
-            if len(entries) >= page_size:
-                has_more = True
-                break
-            if not isinstance(raw, dict):
-                continue
-            content_id = str(raw.get("id") or "").strip() or None
-            source_url = raw.get("webpage_url") or raw.get("original_url")
-            if not source_url and content_id:
-                source_url = f"https://www.youtube.com/watch?v={content_id}"
-            if not source_url:
-                continue
-            duration = raw.get("duration")
-            duration_ms = None
-            try:
-                duration_ms = max(0, int(float(duration) * 1000)) if duration is not None else None
-            except (TypeError, ValueError):
-                pass
-            entries.append(CollectionEntry(
-                source_url=str(source_url),
-                content_id=content_id,
-                title=str(raw.get("title") or content_id or "YouTube Video"),
-                thumbnail_url=None,
-                duration_ms=duration_ms,
-                source_name="youtube",
-            ))
+        if skipped_unavailable > 0:
+            logger.debug("Playlist YouTube: đã bỏ qua %d video bị xóa/riêng tư.", skipped_unavailable)
 
         title = str(info_dict.get("title") or "YouTube Playlist")
-        del raw_entries
         del info_dict
         gc.collect()
         return ResolvedCollection(
@@ -244,6 +333,7 @@ class YouTubeExtractor(BaseExtractor):
             "quiet": True,
             "no_warnings": True,
             "extract_flat": False,
+            "noplaylist": True,
             "socket_timeout": timeout,
             "retries": retries,
             "logger": YtDlpLogFilter(),
@@ -264,32 +354,88 @@ class YouTubeExtractor(BaseExtractor):
         except Exception:
             pass
 
-        with isolated_cookie_file(cookie_file) as safe_cookie:
-            if safe_cookie:
-                ydl_opts["cookiefile"] = safe_cookie
+        _AUTH_RETRY_TRIGGERS = (
+            "confirm you're not a bot",
+            "confirm you’re not a bot",
+            "sign in",
+            "confirm your age",
+            "age-restricted",
+            "inappropriate for some users",
+            "login",
+            "private",
+            "members",
+            "membership",
+            "permission",
+            "cookies",
+            "premium",
+            "unavailable",
+            "the page needs to be reloaded",
+        )
 
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info_dict = ydl.extract_info(url, download=False)
-            except yt_dlp.utils.DownloadError as exc:
-                err_lower = str(exc).lower()
+        # Public-First -> Authenticated Cookie Retry:
+        # Public YouTube videos resolve faster (~1.5-2s) and get full 1080p unified HLS
+        # without hitting per-account SABR-only blocks or exposing cookies.txt to yt-dlp rotation.
+        # YouTube 2-way Watch Sync still uses cookies.txt independently.
+        info_dict = None
+        last_exc: Optional[Exception] = None
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info_dict = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as exc:
+            last_exc = exc
+            err_lower = str(exc).lower()
+            if cookie_file and os.path.isfile(cookie_file) and any(t in err_lower for t in _AUTH_RETRY_TRIGGERS):
+                logger.info(
+                    "Video YouTube cần xác thực hoặc bị giới hạn công khai (%s) — tự động thử lại kèm cookies.txt...",
+                    str(exc).splitlines()[0][:120],
+                )
+                with isolated_cookie_file(cookie_file) as safe_cookie:
+                    if safe_cookie:
+                        auth_opts = dict(ydl_opts)
+                        auth_opts["cookiefile"] = safe_cookie
+                        try:
+                            with yt_dlp.YoutubeDL(auth_opts) as ydl_auth:
+                                info_dict = ydl_auth.extract_info(url, download=False)
+                            last_exc = None
+                        except yt_dlp.utils.DownloadError as auth_exc:
+                            last_exc = auth_exc
+                            err_lower = str(auth_exc).lower()
+                        except Exception as auth_exc:
+                            raise ResolverError(f"Lỗi không xác định khi trích xuất video YouTube: {auth_exc}") from auth_exc
+
+            if info_dict is None and last_exc is not None:
                 if "confirm you're not a bot" in err_lower or "confirm you’re not a bot" in err_lower:
                     raise AuthRequiredError(
                         "YouTube yêu cầu xác minh bot (Sign in to confirm you're not a bot). "
                         "Vui lòng xuất file cookies mới từ trình duyệt và lưu vào Cài đặt."
-                    ) from exc
-                elif any(w in err_lower for w in ("login", "private", "permission", "cookies")):
+                    ) from last_exc
+                elif any(
+                    w in err_lower
+                    for w in (
+                        "login",
+                        "private",
+                        "permission",
+                        "cookies",
+                        "sign in",
+                        "confirm your age",
+                        "age-restricted",
+                        "inappropriate for some users",
+                        "members",
+                        "membership",
+                        "premium",
+                    )
+                ):
                     raise AuthRequiredError(
                         "Video YouTube này yêu cầu đăng nhập hoặc xác thực cookies."
-                    ) from exc
+                    ) from last_exc
                 elif any(w in err_lower for w in ("not found", "deleted", "unavailable", "404")):
-                    raise VideoNotFoundError("Video YouTube không tồn tại hoặc đã bị tác giả gỡ.") from exc
+                    raise VideoNotFoundError("Video YouTube không tồn tại hoặc đã bị tác giả gỡ.") from last_exc
                 elif any(w in err_lower for w in ("connection", "timeout", "timed out")):
-                    raise NetworkError("Lỗi kết nối mạng khi tải thông tin video YouTube.") from exc
+                    raise NetworkError("Lỗi kết nối mạng khi tải thông tin video YouTube.") from last_exc
                 else:
-                    raise ResolverError(f"Lỗi khi trích xuất video YouTube: {exc}") from exc
-            except Exception as exc:
-                raise ResolverError(f"Lỗi không xác định khi trích xuất video YouTube: {exc}") from exc
+                    raise ResolverError(f"Lỗi khi trích xuất video YouTube: {last_exc}") from last_exc
+        except Exception as exc:
+            raise ResolverError(f"Lỗi không xác định khi trích xuất video YouTube: {exc}") from exc
 
         if not info_dict:
             raise VideoNotFoundError("Không tìm thấy thông tin video từ liên kết YouTube được cung cấp.")

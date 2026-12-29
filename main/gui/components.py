@@ -680,6 +680,11 @@ class ListboxTooltip:
             return
 
         self._hide()
+        try:
+            if str(self.listbox.winfo_toplevel().state()) == "withdrawn":
+                return
+        except Exception:
+            pass
         self.tooltip_window = tk.Toplevel(self.listbox)
         self.tooltip_window.wm_overrideredirect(True)
         try:
@@ -687,17 +692,27 @@ class ListboxTooltip:
         except Exception:
             pass
 
-        if self.theme_mgr:
-            if hasattr(self.theme_mgr, "is_dark") and callable(self.theme_mgr.is_dark):
-                is_dark = self.theme_mgr.is_dark()
-            else:
-                is_dark = getattr(self.theme_mgr, "current_theme", "dark") == "dark"
+        if self.theme_mgr and hasattr(self.theme_mgr, "get_palette"):
+            palette = self.theme_mgr.get_palette()
+            metrics = self.theme_mgr.get_metrics()
+            body_font = self.theme_mgr.get_font("body")
+            bg = palette.get("tooltip_bg", "#252526")
+            fg = palette.get("tooltip_fg", "#ffffff")
+            border_color = palette.get("tooltip_border", "#454545")
+            pad_x, pad_y = metrics.tooltip_pad_x, metrics.tooltip_pad_y
         else:
-            is_dark = True
-
-        bg = "#252526" if is_dark else "#ffffe0"
-        fg = "#ffffff" if is_dark else "#000000"
-        border_color = "#454545" if is_dark else "#999999"
+            if self.theme_mgr:
+                if hasattr(self.theme_mgr, "is_dark") and callable(self.theme_mgr.is_dark):
+                    is_dark = self.theme_mgr.is_dark()
+                else:
+                    is_dark = getattr(self.theme_mgr, "current_theme", "dark") == "dark"
+            else:
+                is_dark = True
+            bg = "#252526" if is_dark else "#ffffe0"
+            fg = "#ffffff" if is_dark else "#000000"
+            border_color = "#454545" if is_dark else "#999999"
+            body_font = ("Segoe UI", 9)
+            pad_x, pad_y = 6, 4
 
         frame = tk.Frame(self.tooltip_window, bg=border_color, padx=1, pady=1)
         frame.pack(fill=tk.BOTH, expand=True)
@@ -708,9 +723,9 @@ class ListboxTooltip:
             bg=bg,
             fg=fg,
             justify=tk.LEFT,
-            font=("Segoe UI", 9),
-            padx=6,
-            pady=4,
+            font=body_font,
+            padx=pad_x,
+            pady=pad_y,
         )
         lbl.pack()
 
@@ -747,31 +762,60 @@ class WidgetTooltip:
         text: Union[str, Callable[[], str]],
         theme_mgr: Optional[ThemeManager] = None,
         delay_ms: int = 300,
+        suppress_when: Optional[Callable[[], bool]] = None,
     ):
         self.widget = widget
         self.text = text
         self.theme_mgr = theme_mgr
         self.delay_ms = delay_ms
+        self.suppress_when = suppress_when
         self.tooltip_window: Optional[tk.Toplevel] = None
         self._after_id: Optional[str] = None
+        self._bind_ids = []
+        self._destroyed = False
 
-        self.widget.bind("<Enter>", self._on_enter, add="+")
-        self.widget.bind("<Leave>", self._on_leave, add="+")
-        self.widget.bind("<ButtonPress>", self._on_leave, add="+")
+        for seq, cb in (
+            ("<Enter>", self._on_enter),
+            ("<Leave>", self._on_leave),
+            ("<ButtonPress>", self._on_leave),
+        ):
+            try:
+                bid = self.widget.bind(seq, cb, add="+")
+                self._bind_ids.append((seq, bid))
+            except Exception:
+                pass
 
     def _on_enter(self, _event=None) -> None:
+        if self._destroyed:
+            return
+        if self.suppress_when is not None:
+            try:
+                if self.suppress_when():
+                    self._hide()
+                    return
+            except Exception:
+                pass
         self._cancel_after()
         self._after_id = self.widget.after(self.delay_ms, self._show)
 
     def _show(self) -> None:
-        if self.tooltip_window:
+        if self._destroyed or self.tooltip_window:
             return
+        if self.suppress_when is not None:
+            try:
+                if self.suppress_when():
+                    self._hide()
+                    return
+            except Exception:
+                pass
         content = self.text() if callable(self.text) else self.text
         if not content:
             return
 
         self._hide()
         try:
+            if str(self.widget.winfo_toplevel().state()) == "withdrawn":
+                return
             x_root = self.widget.winfo_rootx() + 10
             y_root = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
         except Exception:
@@ -781,20 +825,34 @@ class WidgetTooltip:
         self.tooltip_window.wm_overrideredirect(True)
         try:
             self.tooltip_window.attributes("-topmost", True)
+            if self.theme_mgr and hasattr(self.theme_mgr, "get_style") and self.theme_mgr.get_style() == "glass":
+                from main.platform_utils import set_windows_rounded_corners
+                self.tooltip_window.attributes("-alpha", 0.90)
+                set_windows_rounded_corners(self.tooltip_window, rounded=True)
         except Exception:
             pass
 
-        if self.theme_mgr:
-            if hasattr(self.theme_mgr, "is_dark") and callable(self.theme_mgr.is_dark):
-                is_dark = self.theme_mgr.is_dark()
-            else:
-                is_dark = getattr(self.theme_mgr, "current_theme", "dark") == "dark"
+        if self.theme_mgr and hasattr(self.theme_mgr, "get_palette"):
+            palette = self.theme_mgr.get_palette()
+            metrics = self.theme_mgr.get_metrics()
+            body_font = self.theme_mgr.get_font("body")
+            bg = palette.get("tooltip_bg", "#252526")
+            fg = palette.get("tooltip_fg", "#ffffff")
+            border_color = palette.get("tooltip_border", "#454545")
+            pad_x, pad_y = metrics.tooltip_pad_x, metrics.tooltip_pad_y
         else:
-            is_dark = True
-
-        bg = "#252526" if is_dark else "#ffffe0"
-        fg = "#ffffff" if is_dark else "#000000"
-        border_color = "#454545" if is_dark else "#999999"
+            if self.theme_mgr:
+                if hasattr(self.theme_mgr, "is_dark") and callable(self.theme_mgr.is_dark):
+                    is_dark = self.theme_mgr.is_dark()
+                else:
+                    is_dark = getattr(self.theme_mgr, "current_theme", "dark") == "dark"
+            else:
+                is_dark = True
+            bg = "#252526" if is_dark else "#ffffe0"
+            fg = "#ffffff" if is_dark else "#000000"
+            border_color = "#454545" if is_dark else "#999999"
+            body_font = ("Segoe UI", 9)
+            pad_x, pad_y = 8, 5
 
         frame = tk.Frame(self.tooltip_window, bg=border_color, padx=1, pady=1)
         frame.pack(fill=tk.BOTH, expand=True)
@@ -805,9 +863,9 @@ class WidgetTooltip:
             bg=bg,
             fg=fg,
             justify=tk.LEFT,
-            font=("Segoe UI", 9),
-            padx=8,
-            pady=5,
+            font=body_font,
+            padx=pad_x,
+            pady=pad_y,
         )
         lbl.pack()
 
@@ -832,6 +890,18 @@ class WidgetTooltip:
 
     def _on_leave(self, _event=None) -> None:
         self._hide()
+
+    def destroy(self) -> None:
+        """Unbind widget listeners, cancel timers, and destroy tooltip window (zero RAM leak)."""
+        self._destroyed = True
+        self._hide()
+        for seq, bid in self._bind_ids:
+            try:
+                if bid and self.widget.winfo_exists():
+                    self.widget.unbind(seq, bid)
+            except Exception:
+                pass
+        self._bind_ids.clear()
 
 
 class SkeletonOverlay:

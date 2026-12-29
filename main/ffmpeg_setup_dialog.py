@@ -53,6 +53,8 @@ class FFmpegDownloadDialog:
 
         try:
             set_windows_dark_titlebar(self._win, dark=is_dark)
+            if theme_mgr is not None and hasattr(theme_mgr, "apply_window_chrome"):
+                theme_mgr.apply_window_chrome(self._win, alpha=0.93, backdrop="acrylic")
         except Exception:
             pass
 
@@ -312,6 +314,8 @@ class FFmpegSetupDialog:
 
         try:
             set_windows_dark_titlebar(self._win, dark=self._is_dark)
+            if getattr(self, "_theme_mgr", None) is not None and hasattr(self._theme_mgr, "apply_window_chrome"):
+                self._theme_mgr.apply_window_chrome(self._win, alpha=0.93, backdrop="acrylic")
         except Exception:
             pass
 

@@ -6,6 +6,7 @@ Supports multiple accounts with per-account session files.
 """
 
 import asyncio
+import heapq
 import logging
 import os
 from pathlib import Path
@@ -24,6 +25,8 @@ from main.extractors.base import (
 )
 
 logger = logging.getLogger("FBVideoWatcher.TelegramManager")
+# Suppress benign Windows INFO log from Telethon's libssl probe when cryptg handles AES natively
+logging.getLogger("telethon.crypto.libssl").setLevel(logging.WARNING)
 
 TELEGRAM_URL_PATTERN = re.compile(
     r"""(?x)
@@ -47,6 +50,43 @@ TELEGRAM_URL_PATTERN = re.compile(
     """,
     re.IGNORECASE,
 )
+
+
+def _align_mtproto_chunk_size(chunk_size: int) -> int:
+    """
+    Ensure chunk_size satisfies Telegram MTProto upload.getFile constraints:
+    - Divisible by 4096 (4 KB)
+    - Divides 1048576 (1 MB) evenly so aligned chunks never cross a 1 MB part boundary.
+    """
+    if chunk_size > 0 and chunk_size <= 1048576 and (chunk_size % 4096) == 0 and (1048576 % chunk_size) == 0:
+        return chunk_size
+    return 512 * 1024
+
+
+def _build_init_request(client, query):
+    """
+    Build a fresh InvokeWithLayerRequest(InitConnectionRequest(..., query=query))
+    without mutating client._init_request in place.
+    """
+    from telethon.tl.alltlobjects import LAYER
+    from telethon.tl.functions import InitConnectionRequest, InvokeWithLayerRequest
+
+    base = getattr(client, "_init_request", None)
+    if isinstance(base, InitConnectionRequest):
+        init_req = InitConnectionRequest(
+            api_id=base.api_id,
+            device_model=base.device_model,
+            system_version=base.system_version,
+            app_version=base.app_version,
+            system_lang_code=base.system_lang_code,
+            lang_pack=base.lang_pack,
+            lang_code=base.lang_code,
+            query=query,
+            proxy=getattr(base, "proxy", None),
+            params=getattr(base, "params", None),
+        )
+        return InvokeWithLayerRequest(LAYER, init_req)
+    return InvokeWithLayerRequest(LAYER, base)
 
 
 class TelegramAccount:
@@ -100,6 +140,16 @@ class TelegramManager:
         self._msg_cache: Dict[str, Any] = {}
         self._cache_lock = threading.Lock()
 
+        # Cache for exported DC auth keys {(session_file, dc_id): AuthKey} (~300 bytes each)
+        # Prevents re-running DH key generation + ExportAuthorization on every HTTP Range/seek.
+        self._dc_auth_keys: Dict[tuple, Any] = {}
+        self._dc_auth_lock = threading.Lock()
+
+        # Event-loop-owned pool of warmed-up MTProtoSender connections per (session_file, dc_id)
+        # Reuses TCP + MTProto sessions across VLC Range requests / seeks; auto-reaped after 45s idle.
+        self._dc_sender_pool: Dict[tuple, List[tuple]] = {}
+        self._dc_reaper_handle: Optional[asyncio.TimerHandle] = None
+
         self._ensure_loop_started()
         self._load_settings()
 
@@ -132,6 +182,60 @@ class TelegramManager:
         self._ensure_loop_started()
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result(timeout=timeout)
+
+    def _schedule_pool_reaper(self, idle_ttl: float = 45.0) -> None:
+        """Schedule idle disconnection of pooled DC senders on self._loop."""
+        if self._loop is None or not self._loop.is_running():
+            return
+        if self._dc_reaper_handle is not None:
+            return
+
+        def _reap_trigger():
+            self._dc_reaper_handle = None
+            asyncio.ensure_future(self._reap_idle_senders(idle_ttl), loop=self._loop)
+
+        self._dc_reaper_handle = self._loop.call_later(15.0, _reap_trigger)
+
+    async def _reap_idle_senders(self, idle_ttl: float = 45.0) -> None:
+        now = time.monotonic()
+        to_disconnect = []
+        has_remaining = False
+        for key in list(self._dc_sender_pool.keys()):
+            kept = []
+            for sender, last_used in self._dc_sender_pool.get(key, []):
+                if (now - last_used) >= idle_ttl or not sender.is_connected():
+                    to_disconnect.append(sender)
+                else:
+                    kept.append((sender, last_used))
+            if kept:
+                self._dc_sender_pool[key] = kept
+                has_remaining = True
+            else:
+                self._dc_sender_pool.pop(key, None)
+        if to_disconnect:
+            await asyncio.gather(*[s.disconnect() for s in to_disconnect], return_exceptions=True)
+        if has_remaining:
+            self._schedule_pool_reaper(idle_ttl)
+
+    def _clear_sender_pool(self, session_file: Optional[str] = None) -> None:
+        """Disconnect and remove pooled DC senders (for one account or all)."""
+        if self._loop is None or not self._loop.is_running():
+            return
+
+        async def _clear():
+            to_disconnect = []
+            for key in list(self._dc_sender_pool.keys()):
+                if session_file is None or key[0] == session_file:
+                    entries = self._dc_sender_pool.pop(key, [])
+                    for sender, _ in entries:
+                        to_disconnect.append(sender)
+            if to_disconnect:
+                await asyncio.gather(*[s.disconnect() for s in to_disconnect], return_exceptions=True)
+
+        try:
+            self._run_coro(_clear(), timeout=5)
+        except Exception:
+            pass
 
     def _load_settings(self):
         """Load API credentials and accounts list from settings.json."""
@@ -184,6 +288,9 @@ class TelegramManager:
             return
         self._api_id = new_id
         self._api_hash = new_hash
+        with self._dc_auth_lock:
+            self._dc_auth_keys.clear()
+        self._clear_sender_pool()
         # Disconnect all existing clients so they reconnect with new credentials
         with self._accounts_lock:
             for acc in self._accounts:
@@ -252,6 +359,11 @@ class TelegramManager:
                 p.unlink()
             except Exception:
                 pass
+
+        with self._dc_auth_lock:
+            for k in [k for k in self._dc_auth_keys if k[0] == account.session_file]:
+                self._dc_auth_keys.pop(k, None)
+        self._clear_sender_pool(account.session_file)
 
         with self._accounts_lock:
             try:
@@ -516,6 +628,11 @@ class TelegramManager:
                             pass
                     acc._client = None
 
+            with self._dc_auth_lock:
+                for k in [k for k in self._dc_auth_keys if k[0] == acc.session_file]:
+                    self._dc_auth_keys.pop(k, None)
+            self._clear_sender_pool(acc.session_file)
+
             # Remove session files
             for p in CONFIG_DIR.glob(f"{Path(acc.session_file).stem}*"):
                 try:
@@ -767,6 +884,28 @@ class TelegramManager:
         chunk_queue: queue.Queue = queue.Queue(maxsize=16)  # Max 16 * 512KB = 8MB buffer in memory
         stop_event = asyncio.Event()
 
+        effective_chunk_size = _align_mtproto_chunk_size(chunk_size)
+
+        async def _enqueue_chunk(data: bytes) -> bool:
+            while not stop_event.is_set():
+                try:
+                    chunk_queue.put_nowait(data)
+                    return True
+                except queue.Full:
+                    await asyncio.sleep(0.02)
+            return False
+
+        async def _enqueue_terminal(item) -> None:
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    chunk_queue.put_nowait(item)
+                    return
+                except queue.Full:
+                    if stop_event.is_set():
+                        return
+                    await asyncio.sleep(0.01)
+
         async def _producer():
             try:
                 if not client.is_connected():
@@ -777,65 +916,255 @@ class TelegramManager:
                 if doc is None and hasattr(media, "size") and hasattr(media, "dc_id"):
                     doc = media
 
-                if doc is not None and getattr(doc, "size", 0) > 0 and req_len > chunk_size * 2:
+                if doc is not None and getattr(doc, "size", 0) > 0 and req_len > effective_chunk_size * 2:
+                    from telethon import errors as tl_errors
                     from telethon import utils
                     from telethon.network import MTProtoSender
-                    from telethon.tl.alltlobjects import LAYER
-                    from telethon.tl.functions import InvokeWithLayerRequest
                     from telethon.tl.functions.auth import ExportAuthorizationRequest, ImportAuthorizationRequest
+                    from telethon.tl.functions.help import GetConfigRequest
                     from telethon.tl.functions.upload import GetFileRequest
 
                     dc_id, location = utils.get_input_location(doc)
                     dc = await client._get_dc(dc_id)
-                    auth_key = None if dc_id and client.session.dc_id != dc_id else client.session.auth_key
+                    dc_cache_key = (resolved_account.session_file, dc_id)
+                    is_foreign_dc = bool(dc_id and client.session.dc_id != dc_id)
 
-                    num_senders = 3
-                    senders = []
-                    try:
-                        for _ in range(num_senders):
-                            if stop_event.is_set():
-                                break
-                            s = MTProtoSender(auth_key, loggers=client._log)
+                    if is_foreign_dc:
+                        with self._dc_auth_lock:
+                            auth_key = self._dc_auth_keys.get(dc_cache_key)
+                    else:
+                        auth_key = client.session.auth_key
+
+                    # Align to effective_chunk_size (512 KB, evenly dividing 1 MB).
+                    # MTProto upload.getFile requires offset % limit == 0 and no chunk may cross a 1 MB boundary.
+                    aligned_start = (start_byte // effective_chunk_size) * effective_chunk_size
+                    lead_skip = start_byte - aligned_start
+                    total_to_fetch = end_byte - aligned_start + 1
+                    num_chunks = (total_to_fetch + effective_chunk_size - 1) // effective_chunk_size
+
+                    MAX_STREAM_SENDERS = min(6, max(1, num_chunks))
+                    PIPE_PER_SENDER = 2
+                    WINDOW_SIZE = 12       # 12 * 512KB = 6 MB bounded reorder buffer
+                    CONNECT_TIMEOUT = 6.0  # Never let 1 slow TCP handshake stall the other 5 senders
+                    CHUNK_TIMEOUT = 10.0   # Evict stalled sender & retry chunk on healthy workers
+
+                    active_senders: List[Any] = []
+                    unhealthy_senders: set = set()
+                    worker_tasks: List[asyncio.Task] = []
+                    ramp_tasks: List[asyncio.Task] = []
+
+                    next_assign = 0
+                    next_consume = 0
+                    retry_heap: List[int] = []
+                    chunk_retries: Dict[int, int] = {}
+                    ready_chunks: Dict[int, bytes] = {}
+                    eof_idx: Optional[int] = None
+                    fatal_error: Optional[Exception] = None
+
+                    chunk_ready_event = asyncio.Event()
+                    window_space_event = asyncio.Event()
+                    window_space_event.set()
+
+                    async def _open_sender(existing_key):
+                        s = MTProtoSender(existing_key, loggers=client._log)
+                        try:
                             await s.connect(client._connection(
                                 dc.ip_address, dc.port, dc.id,
                                 loggers=client._log, proxy=client._proxy
                             ))
-                            if not auth_key:
+                            if not existing_key:
                                 auth = await client(ExportAuthorizationRequest(dc_id))
-                                client._init_request.query = ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
-                                req = InvokeWithLayerRequest(LAYER, client._init_request)
+                                req = _build_init_request(
+                                    client,
+                                    ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes),
+                                )
                                 await s.send(req)
-                                auth_key = s.auth_key
                             else:
-                                req = InvokeWithLayerRequest(LAYER, client._init_request)
+                                req = _build_init_request(client, GetConfigRequest())
                                 await s.send(req)
-                            senders.append(s)
+                            return s
+                        except Exception:
+                            try:
+                                await s.disconnect()
+                            except Exception:
+                                pass
+                            raise
 
-                        ALIGNMENT = 4096  # MTProto requires offset divisible by 1KB / 4KB
-                        aligned_start = (start_byte // ALIGNMENT) * ALIGNMENT
-                        lead_skip = start_byte - aligned_start
-                        total_to_fetch = end_byte - aligned_start + 1
-                        num_chunks = (total_to_fetch + chunk_size - 1) // chunk_size
+                    async def _worker(sender):
+                        nonlocal next_assign, eof_idx, fatal_error
+                        while not stop_event.is_set() and fatal_error is None:
+                            if sender in unhealthy_senders:
+                                return
 
-                        in_flight = {}
-                        for idx in range(min(len(senders), num_chunks)):
-                            chunk_offset = aligned_start + idx * chunk_size
+                            idx = None
+                            if retry_heap and retry_heap[0] < next_consume + WINDOW_SIZE:
+                                idx = heapq.heappop(retry_heap)
+                            elif next_assign < num_chunks and (eof_idx is None or next_assign < eof_idx):
+                                if next_assign >= next_consume + WINDOW_SIZE:
+                                    window_space_event.clear()
+                                    if stop_event.is_set() or fatal_error is not None:
+                                        return
+                                    await window_space_event.wait()
+                                    continue
+                                idx = next_assign
+                                next_assign += 1
+                            elif retry_heap:
+                                window_space_event.clear()
+                                if stop_event.is_set() or fatal_error is not None:
+                                    return
+                                await window_space_event.wait()
+                                continue
+                            else:
+                                return
+
+                            chunk_offset = aligned_start + idx * effective_chunk_size
                             if total_len > 0 and chunk_offset >= total_len:
-                                break
-                            in_flight[idx] = client.loop.create_task(
-                                client._call(senders[idx % len(senders)], GetFileRequest(
-                                    location, offset=chunk_offset, limit=chunk_size
-                                ))
-                            )
+                                if eof_idx is None or idx < eof_idx:
+                                    eof_idx = idx
+                                chunk_ready_event.set()
+                                return
 
+                            try:
+                                res = await asyncio.wait_for(
+                                    client._call(sender, GetFileRequest(
+                                        location, offset=chunk_offset, limit=effective_chunk_size
+                                    )),
+                                    timeout=CHUNK_TIMEOUT,
+                                )
+                                data = res.bytes if res else b""
+                                ready_chunks[idx] = data
+                                if len(data) < effective_chunk_size:
+                                    if eof_idx is None or (idx + 1) < eof_idx:
+                                        eof_idx = idx + 1
+                                chunk_ready_event.set()
+                            except asyncio.CancelledError:
+                                raise
+                            except (asyncio.TimeoutError, ConnectionError, OSError) as net_exc:
+                                unhealthy_senders.add(sender)
+                                retries = chunk_retries.get(idx, 0) + 1
+                                chunk_retries[idx] = retries
+                                if retries <= 3 and not stop_event.is_set():
+                                    heapq.heappush(retry_heap, idx)
+                                    window_space_event.set()
+                                    chunk_ready_event.set()
+                                    return
+                                if fatal_error is None:
+                                    fatal_error = net_exc
+                                chunk_ready_event.set()
+                                return
+                            except Exception as rpc_exc:
+                                if isinstance(rpc_exc, (tl_errors.AuthKeyUnregisteredError, tl_errors.UnauthorizedError)):
+                                    unhealthy_senders.add(sender)
+                                    if is_foreign_dc:
+                                        with self._dc_auth_lock:
+                                            self._dc_auth_keys.pop(dc_cache_key, None)
+                                if fatal_error is None:
+                                    fatal_error = rpc_exc
+                                chunk_ready_event.set()
+                                return
+
+                    def _spawn_workers_for_sender(s):
+                        for _ in range(PIPE_PER_SENDER):
+                            worker_tasks.append(client.loop.create_task(_worker(s)))
+
+                    async def _ramp_extra_sender(seed_key):
+                        try:
+                            s = await asyncio.wait_for(_open_sender(seed_key), timeout=CONNECT_TIMEOUT)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.debug("Background DC sender connect skipped: %s", exc)
+                            return
+                        if stop_event.is_set() or fatal_error is not None:
+                            try:
+                                await s.disconnect()
+                            except Exception:
+                                pass
+                            return
+                        active_senders.append(s)
+                        _spawn_workers_for_sender(s)
+                        chunk_ready_event.set()
+
+                    try:
+                        # 1. Check out already-warmed healthy senders from the DC pool (0ms reconnect!)
+                        pooled = self._dc_sender_pool.get(dc_cache_key, [])
+                        while pooled and len(active_senders) < MAX_STREAM_SENDERS:
+                            s, _last_used = pooled.pop()
+                            if s.is_connected():
+                                active_senders.append(s)
+                            else:
+                                try:
+                                    await s.disconnect()
+                                except Exception:
+                                    pass
+                        if not pooled:
+                            self._dc_sender_pool.pop(dc_cache_key, None)
+
+                        # 2. Ensure at least 1 sender is ready immediately (never block first byte on 5 stragglers!)
+                        if not active_senders:
+                            try:
+                                s0 = await _open_sender(auth_key)
+                            except (tl_errors.AuthKeyUnregisteredError, tl_errors.UnauthorizedError):
+                                if is_foreign_dc and auth_key is not None:
+                                    with self._dc_auth_lock:
+                                        self._dc_auth_keys.pop(dc_cache_key, None)
+                                    auth_key = None
+                                    s0 = await _open_sender(None)
+                                else:
+                                    raise
+                            active_senders.append(s0)
+                            if auth_key is None and getattr(s0, "auth_key", None) is not None:
+                                auth_key = s0.auth_key
+                                if is_foreign_dc:
+                                    with self._dc_auth_lock:
+                                        self._dc_auth_keys[dc_cache_key] = auth_key
+
+                        # Start fetching Chunk 0 IMMEDIATELY on available sender(s)
+                        for s in active_senders:
+                            _spawn_workers_for_sender(s)
+
+                        # 3. Ramp up remaining senders up to MAX_STREAM_SENDERS in background!
+                        needed_extra = MAX_STREAM_SENDERS - len(active_senders)
+                        if needed_extra > 0 and num_chunks > 1 and not stop_event.is_set():
+                            for _ in range(needed_extra):
+                                ramp_tasks.append(client.loop.create_task(_ramp_extra_sender(auth_key)))
+
+                        # 4. Ordered consumer loop with sliding-window backpressure
                         bytes_delivered = 0
-                        for next_consume in range(num_chunks):
-                            if stop_event.is_set():
+                        while next_consume < num_chunks and not stop_event.is_set():
+                            if fatal_error is not None:
+                                raise fatal_error
+
+                            if eof_idx is not None and next_consume >= eof_idx:
                                 break
-                            if next_consume not in in_flight:
-                                break
-                            res = await in_flight.pop(next_consume)
-                            chunk = res.bytes if res else b""
+
+                            if next_consume not in ready_chunks:
+                                # Check if all workers & ramp tasks exited without producing next_consume
+                                any_alive = any(not t.done() for t in worker_tasks) or any(not t.done() for t in ramp_tasks)
+                                if not any_alive:
+                                    if retry_heap and not stop_event.is_set():
+                                        # All senders became unhealthy while retries remain: open 1 fresh replacement
+                                        try:
+                                            rep = await asyncio.wait_for(_open_sender(auth_key), timeout=CONNECT_TIMEOUT)
+                                            active_senders.append(rep)
+                                            _spawn_workers_for_sender(rep)
+                                            continue
+                                        except Exception as rep_exc:
+                                            raise rep_exc
+                                    break
+
+                                chunk_ready_event.clear()
+                                if next_consume not in ready_chunks and fatal_error is None:
+                                    try:
+                                        await asyncio.wait_for(chunk_ready_event.wait(), timeout=0.5)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                continue
+
+                            chunk = ready_chunks.pop(next_consume)
+                            next_consume += 1
+                            window_space_event.set()
+
                             if not chunk:
                                 break
 
@@ -843,16 +1172,6 @@ class TelegramManager:
                             if lead_skip > 0:
                                 if len(chunk) <= lead_skip:
                                     lead_skip -= len(chunk)
-                                    next_to_fetch = next_consume + len(senders)
-                                    if next_to_fetch < num_chunks and not stop_event.is_set():
-                                        fetch_offset = aligned_start + next_to_fetch * chunk_size
-                                        if total_len <= 0 or fetch_offset < total_len:
-                                            s_idx = next_to_fetch % len(senders)
-                                            in_flight[next_to_fetch] = client.loop.create_task(
-                                                client._call(senders[s_idx], GetFileRequest(
-                                                    location, offset=fetch_offset, limit=chunk_size
-                                                ))
-                                            )
                                     continue
                                 chunk = chunk[lead_skip:]
                                 lead_skip = 0
@@ -864,29 +1183,17 @@ class TelegramManager:
                             if len(chunk) > remaining_needed:
                                 chunk = chunk[:remaining_needed]
 
-                            while not stop_event.is_set():
-                                try:
-                                    chunk_queue.put(chunk, timeout=0.05)
-                                    break
-                                except queue.Full:
-                                    await asyncio.sleep(0.02)
+                            if not await _enqueue_chunk(chunk):
+                                break
 
                             bytes_delivered += len(chunk)
                             if bytes_delivered >= req_len:
                                 break
-
-                            next_to_fetch = next_consume + len(senders)
-                            if next_to_fetch < num_chunks and not stop_event.is_set():
-                                fetch_offset = aligned_start + next_to_fetch * chunk_size
-                                if total_len <= 0 or fetch_offset < total_len:
-                                    s_idx = next_to_fetch % len(senders)
-                                    in_flight[next_to_fetch] = client.loop.create_task(
-                                        client._call(senders[s_idx], GetFileRequest(
-                                            location, offset=fetch_offset, limit=chunk_size
-                                        ))
-                                    )
                     finally:
-                        for t in in_flight.values():
+                        stop_event.set()
+                        window_space_event.set()
+                        chunk_ready_event.set()
+                        for t in worker_tasks + ramp_tasks:
                             if not t.done():
                                 t.cancel()
                             else:
@@ -894,22 +1201,41 @@ class TelegramManager:
                                     t.exception()
                                 except Exception:
                                     pass
-                        if in_flight:
-                            await asyncio.gather(*in_flight.values(), return_exceptions=True)
-                        await asyncio.gather(*[s.disconnect() for s in senders], return_exceptions=True)
+                        if worker_tasks or ramp_tasks:
+                            await asyncio.gather(*(worker_tasks + ramp_tasks), return_exceptions=True)
+
+                        # Return healthy connected senders to pool for 0ms reuse on next Range/seek
+                        now_mono = time.monotonic()
+                        pool_bucket = self._dc_sender_pool.setdefault(dc_cache_key, [])
+                        to_close = []
+                        for s in active_senders:
+                            if (
+                                s not in unhealthy_senders
+                                and s.is_connected()
+                                and len(pool_bucket) < 6
+                            ):
+                                pool_bucket.append((s, now_mono))
+                            else:
+                                to_close.append(s)
+                        if pool_bucket:
+                            self._schedule_pool_reaper(45.0)
+                        else:
+                            self._dc_sender_pool.pop(dc_cache_key, None)
+                        if to_close:
+                            await asyncio.gather(*[s.disconnect() for s in to_close], return_exceptions=True)
                 else:
-                    ALIGNMENT = 4096
-                    aligned_start = (start_byte // ALIGNMENT) * ALIGNMENT
+                    # Align offset to effective_chunk_size (divides 1 MB) to avoid MTProto LimitInvalidError
+                    aligned_start = (start_byte // effective_chunk_size) * effective_chunk_size
                     lead_skip = start_byte - aligned_start
                     total_to_fetch = end_byte - aligned_start + 1
-                    chunks_limit = (total_to_fetch + chunk_size - 1) // chunk_size
+                    chunks_limit = (total_to_fetch + effective_chunk_size - 1) // effective_chunk_size
 
                     bytes_delivered = 0
                     async for chunk in client.iter_download(
                         media,
                         offset=aligned_start,
                         limit=chunks_limit,
-                        request_size=chunk_size,
+                        request_size=effective_chunk_size,
                     ):
                         if stop_event.is_set():
                             break
@@ -927,21 +1253,16 @@ class TelegramManager:
                         if len(chunk) > remaining_needed:
                             chunk = chunk[:remaining_needed]
 
-                        # Thread-safe put into queue with backpressure
-                        while not stop_event.is_set():
-                            try:
-                                chunk_queue.put(chunk, timeout=0.05)
-                                break
-                            except queue.Full:
-                                await asyncio.sleep(0.02)
+                        if not await _enqueue_chunk(chunk):
+                            break
 
                         bytes_delivered += len(chunk)
                         if bytes_delivered >= req_len:
                             break
             except Exception as exc:
-                chunk_queue.put(exc)
+                await _enqueue_terminal(exc)
             finally:
-                chunk_queue.put(None)  # Sentinel to signify completion
+                await _enqueue_terminal(None)  # Sentinel to signify completion
 
         producer_fut = asyncio.run_coroutine_threadsafe(_producer(), self._loop)
 
@@ -1069,9 +1390,8 @@ class FastTelethonDownloader:
     ) -> Path:
         from telethon import utils
         from telethon.network import MTProtoSender
-        from telethon.tl.alltlobjects import LAYER
-        from telethon.tl.functions import InvokeWithLayerRequest
         from telethon.tl.functions.auth import ExportAuthorizationRequest, ImportAuthorizationRequest
+        from telethon.tl.functions.help import GetConfigRequest
         from telethon.tl.functions.upload import GetFileRequest
 
         if not self.client.is_connected():
@@ -1092,26 +1412,52 @@ class FastTelethonDownloader:
         auth_key = None if dc_id and self.client.session.dc_id != dc_id else self.client.session.auth_key
 
         try:
-            for _ in range(num_workers):
-                if cancel_check and cancel_check():
-                    raise RuntimeError("Người dùng đã hủy quá trình tải.")
-                s = MTProtoSender(auth_key, loggers=self.client._log)
+            async def _open_worker(existing_key):
+                s = MTProtoSender(existing_key, loggers=self.client._log)
                 await s.connect(self.client._connection(
                     dc.ip_address, dc.port, dc.id,
                     loggers=self.client._log, proxy=self.client._proxy
                 ))
-                if not auth_key:
+                if not existing_key:
                     auth = await self.client(ExportAuthorizationRequest(dc_id))
-                    self.client._init_request.query = ImportAuthorizationRequest(
-                        id=auth.id, bytes=auth.bytes
+                    req = _build_init_request(
+                        self.client,
+                        ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes),
                     )
-                    req = InvokeWithLayerRequest(LAYER, self.client._init_request)
                     await s.send(req)
-                    auth_key = s.auth_key
                 else:
-                    req = InvokeWithLayerRequest(LAYER, self.client._init_request)
+                    req = _build_init_request(self.client, GetConfigRequest())
                     await s.send(req)
-                self.senders.append(s)
+                return s
+
+            if not auth_key:
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Người dùng đã hủy quá trình tải.")
+                s0 = await _open_worker(None)
+                self.senders.append(s0)
+                auth_key = s0.auth_key
+                if num_workers > 1:
+                    extra = await asyncio.gather(
+                        *[_open_worker(auth_key) for _ in range(num_workers - 1)],
+                        return_exceptions=True,
+                    )
+                    for item in extra:
+                        if not isinstance(item, Exception):
+                            self.senders.append(item)
+            else:
+                workers = await asyncio.gather(
+                    *[_open_worker(auth_key) for _ in range(num_workers)],
+                    return_exceptions=True,
+                )
+                first_err = None
+                for item in workers:
+                    if isinstance(item, Exception):
+                        if first_err is None:
+                            first_err = item
+                    else:
+                        self.senders.append(item)
+                if not self.senders and first_err is not None:
+                    raise first_err
 
             queue: asyncio.Queue = asyncio.Queue()
             for i in range(part_count):

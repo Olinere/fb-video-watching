@@ -236,6 +236,111 @@ class TestExtractorArchitecture(unittest.TestCase):
             self.assertGreater(slept_duration, 2.0)
             self.assertLessEqual(slept_duration, 4.0)
 
+    def test_youtube_extractor_public_first_and_auth_cookie_retry(self):
+        """
+        Verify YouTubeExtractor Public-First -> Authenticated Cookie Retry strategy:
+        1. Public video resolves on 1st attempt WITHOUT cookiefile (avoids SABR & cookie rotation).
+        2. Age-gated / bot-checked video retries WITH cookiefile and succeeds.
+        3. Private video without cookie raises AuthRequiredError.
+        """
+        from unittest.mock import patch, MagicMock
+        import yt_dlp
+        from main.extractors.base import AuthRequiredError
+        from main.extractors.youtube import YouTubeExtractor
+
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tf:
+            tf.write(b"# Netscape HTTP Cookie File\n")
+            cookie_path = tf.name
+
+        try:
+            ext = YouTubeExtractor()
+
+            # 1. Public video with cookie_file configured -> single anonymous call
+            seen_public = []
+
+            def make_ydl_public(opts):
+                seen_public.append(dict(opts))
+                cm = MagicMock()
+                inst = MagicMock()
+                cm.__enter__.return_value = inst
+                inst.extract_info.return_value = {
+                    "id": "FDpKTCpOasc",
+                    "title": "Public YouTube Video",
+                    "duration": 600,
+                    "formats": [
+                        {"format_id": "18", "url": "https://example.com/public.mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720}
+                    ],
+                }
+                return cm
+
+            with patch("yt_dlp.YoutubeDL", side_effect=make_ydl_public):
+                res = ext.extract("https://www.youtube.com/watch?v=FDpKTCpOasc", cookie_file=cookie_path)
+            self.assertEqual(res.stream_url, "https://example.com/public.mp4")
+            self.assertEqual(len(seen_public), 1)
+            self.assertNotIn("cookiefile", seen_public[0])
+
+            # 2. Age-gated / bot-checked video -> anonymous fails, retries with cookiefile and succeeds
+            seen_auth = []
+
+            def make_ydl_auth(opts):
+                seen_auth.append(dict(opts))
+                cm = MagicMock()
+                inst = MagicMock()
+                cm.__enter__.return_value = inst
+                if "cookiefile" not in opts:
+                    inst.extract_info.side_effect = yt_dlp.utils.DownloadError(
+                        "ERROR: [youtube] age123: Sign in to confirm your age"
+                    )
+                else:
+                    inst.extract_info.return_value = {
+                        "id": "age123",
+                        "title": "Age-Gated Video",
+                        "duration": 300,
+                        "formats": [
+                            {"format_id": "18", "url": "https://example.com/age.mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720}
+                        ],
+                    }
+                return cm
+
+            with patch("yt_dlp.YoutubeDL", side_effect=make_ydl_auth):
+                res_auth = ext.extract("https://www.youtube.com/watch?v=age12345678", cookie_file=cookie_path)
+            self.assertEqual(res_auth.stream_url, "https://example.com/age.mp4")
+            self.assertEqual(len(seen_auth), 2)
+            self.assertNotIn("cookiefile", seen_auth[0])
+            self.assertIn("cookiefile", seen_auth[1])
+
+            # 3. Private video with no cookie_file -> raises AuthRequiredError
+            with patch("yt_dlp.YoutubeDL", side_effect=make_ydl_auth):
+                with self.assertRaises(AuthRequiredError):
+                    ext.extract("https://www.youtube.com/watch?v=age12345678", cookie_file=None)
+
+            # 4. 'webpage' in timeout/404 errors must NOT match age trigger or misclassify as AuthRequiredError
+            from main.extractors.base import NetworkError, VideoNotFoundError
+            seen_err = []
+
+            def make_ydl_err(msg):
+                def _factory(opts):
+                    seen_err.append(dict(opts))
+                    cm = MagicMock()
+                    inst = MagicMock()
+                    cm.__enter__.return_value = inst
+                    inst.extract_info.side_effect = yt_dlp.utils.DownloadError(msg)
+                    return cm
+                return _factory
+
+            with patch("yt_dlp.YoutubeDL", side_effect=make_ydl_err("Unable to download webpage: timed out")):
+                with self.assertRaises(NetworkError):
+                    ext.extract("https://www.youtube.com/watch?v=net12345678", cookie_file=cookie_path)
+            self.assertEqual(len(seen_err), 1, "Timeout on webpage must not retry with cookies")
+
+            seen_err.clear()
+            with patch("yt_dlp.YoutubeDL", side_effect=make_ydl_err("Unable to download webpage: HTTP Error 404: Not Found")):
+                with self.assertRaises(VideoNotFoundError):
+                    ext.extract("https://www.youtube.com/watch?v=nf123456789", cookie_file=cookie_path)
+            self.assertEqual(len(seen_err), 1, "404 on webpage must not retry with cookies")
+        finally:
+            Path(cookie_path).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

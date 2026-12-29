@@ -3,6 +3,7 @@ Platform-specific utilities for window embedding, theme styling, and OS integrat
 Isolates platform dependencies cleanly behind cross-platform wrappers.
 """
 
+import os
 import sys
 import ctypes
 from pathlib import Path
@@ -92,6 +93,91 @@ def set_windows_dark_titlebar(window: Any, dark: bool = True) -> None:
                 ctypes.byref(value),
                 ctypes.sizeof(value),
             )
+    except Exception:
+        pass
+
+
+def set_windows_titlebar_color(window: Any, bg_hex: Optional[str]) -> None:
+    """
+    Tint the Windows 11 native title bar (DWMWA_CAPTION_COLOR = 35) to blend
+    seamlessly with the active theme canvas. Pass None to restore OS default.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        DWMWA_CAPTION_COLOR = 35
+        if bg_hex is None:
+            colorref = ctypes.c_uint32(0xFFFFFFFF)  # DWMWA_COLOR_DEFAULT
+        else:
+            raw = bg_hex.strip().lstrip("#")
+            if len(raw) == 3:
+                raw = "".join(c * 2 for c in raw)
+            r, g, b = int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+            # Win32 COLORREF is 0x00BBGGRR
+            colorref = ctypes.c_uint32((b << 16) | (g << 8) | r)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            ctypes.byref(colorref),
+            ctypes.sizeof(colorref),
+        )
+    except Exception:
+        pass
+
+
+def set_windows_rounded_corners(window: Any, rounded: bool = True) -> None:
+    """
+    Enable hardware-accelerated Windows 11 rounded corners + native OS shadow
+    on a Tk / Toplevel window (DWMWA_WINDOW_CORNER_PREFERENCE = 33).
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        DWMWA_WINDOW_CORNER_PREFERENCE = 33
+        DWMWCP_ROUND = 2
+        DWMWCP_DONOTROUND = 1
+        pref = ctypes.c_int(DWMWCP_ROUND if rounded else DWMWCP_DONOTROUND)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
+        )
+    except Exception:
+        pass
+
+
+def set_windows_backdrop(window: Any, backdrop: str = "none") -> None:
+    """
+    Enable Windows 11 native DWM System Backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38):
+        'none' (1) | 'mica' (2) | 'acrylic' (3) | 'tabbed' (4)
+    Safe no-op on Windows 10 and non-Windows platforms.
+    """
+    if sys.platform != "win32":
+        return
+    mapping = {"auto": 0, "none": 1, "mica": 2, "acrylic": 3, "tabbed": 4}
+    val = mapping.get((backdrop or "none").lower(), 1)
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        DWMWA_SYSTEMBACKDROP_TYPE = 38
+        c_val = ctypes.c_int(val)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            ctypes.byref(c_val),
+            ctypes.sizeof(c_val),
+        )
     except Exception:
         pass
 
@@ -256,6 +342,8 @@ def show_windows_toast(title: str, message: str) -> bool:
     """
     Display native Windows Toast Notification (Windows 10/11) asynchronously.
     Runs completely in the background without opening a console window.
+    Passes title/message strictly via environment variables to eliminate
+    PowerShell command injection (CWE-78) from untrusted video titles/filenames.
     """
     if sys.platform != "win32":
         return False
@@ -263,22 +351,26 @@ def show_windows_toast(title: str, message: str) -> bool:
     import base64
     import subprocess
 
-    safe_title = title.replace('"', '`"').replace("$", "`$")
-    safe_msg = message.replace('"', '`"').replace("$", "`$")
+    safe_title = str(title or "").replace("\x00", "")[:256]
+    safe_msg = str(message or "").replace("\x00", "")[:512]
 
-    ps_code = f"""
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
-$nodes = $template.GetElementsByTagName("text")
-$nodes.Item(0).InnerText = "{safe_title}"
-$nodes.Item(1).InnerText = "{safe_msg}"
-$toast = [Windows.UI.Notifications.ToastNotification]::new($template)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe").Show($toast)
-"""
+    ps_code = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+        "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)\n"
+        "$nodes = $template.GetElementsByTagName('text')\n"
+        "$nodes.Item(0).InnerText = $env:FBVW_TOAST_TITLE\n"
+        "$nodes.Item(1).InnerText = $env:FBVW_TOAST_MSG\n"
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($template)\n"
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)\n"
+    )
     try:
+        env = os.environ.copy()
+        env["FBVW_TOAST_TITLE"] = safe_title
+        env["FBVW_TOAST_MSG"] = safe_msg
         enc = base64.b64encode(ps_code.encode("utf-16le")).decode("ascii")
         subprocess.Popen(
             ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return True
@@ -881,18 +973,43 @@ def _get_ipc_pipe_name() -> str:
     return rf"\\.\pipe\fbvw_ipc_{username}"
 
 
+def _get_ipc_authkey() -> bytes:
+    """Return a per-user random IPC authkey persisted in CONFIG_DIR (never hardcoded)."""
+    import secrets
+    from main.constants import CONFIG_DIR
+    key_file = CONFIG_DIR / ".ipc_authkey"
+    try:
+        if key_file.is_file():
+            data = key_file.read_bytes().strip()
+            if len(data) >= 32:
+                return data[:64]
+        key = secrets.token_hex(32).encode("ascii")
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = key_file.with_name(".ipc_authkey.tmp")
+        tmp.write_bytes(key)
+        os.replace(tmp, key_file)
+        return key
+    except OSError:
+        return secrets.token_bytes(32)
+
+
+_IPC_MAX_MESSAGE_BYTES = 65536
 _ipc_listener = None
 
 
 def send_to_existing_instance(payload: dict) -> bool:
-    """Attempt to forward launch request payload to an active instance via Named Pipe."""
+    """Attempt to forward JSON launch request payload to an active instance via Named Pipe (zero pickle)."""
     if sys.platform != "win32":
         return False
+    import json
     from multiprocessing.connection import Client
     try:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if len(raw) > _IPC_MAX_MESSAGE_BYTES:
+            return False
         pipe_name = _get_ipc_pipe_name()
-        conn = Client(pipe_name, "AF_PIPE", authkey=b"fbvw_ipc")
-        conn.send(payload)
+        conn = Client(pipe_name, "AF_PIPE", authkey=_get_ipc_authkey())
+        conn.send_bytes(raw)
         conn.close()
         return True
     except Exception:
@@ -900,16 +1017,17 @@ def send_to_existing_instance(payload: dict) -> bool:
 
 
 def start_ipc_server(on_payload_callback: Callable[[dict], None]) -> Optional[Any]:
-    """Start Named Pipe listener in background thread to receive payloads from other instances."""
+    """Start Named Pipe listener in background thread using strict JSON bytes (eliminates CWE-502 pickle RCE)."""
     if sys.platform != "win32":
         return None
     global _ipc_listener
+    import json
     from multiprocessing.connection import Listener
     import threading
 
     try:
         pipe_name = _get_ipc_pipe_name()
-        listener = Listener(pipe_name, "AF_PIPE", authkey=b"fbvw_ipc")
+        listener = Listener(pipe_name, "AF_PIPE", authkey=_get_ipc_authkey())
         _ipc_listener = listener
     except Exception:
         return None
@@ -921,12 +1039,16 @@ def start_ipc_server(on_payload_callback: Callable[[dict], None]) -> Optional[An
             except Exception:
                 break
             try:
-                payload = conn.recv()
+                raw = conn.recv_bytes(_IPC_MAX_MESSAGE_BYTES)
                 conn.close()
+                payload = json.loads(raw.decode("utf-8"))
                 if isinstance(payload, dict):
                     on_payload_callback(payload)
             except Exception:
-                pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     t = threading.Thread(target=_loop, name="FBVW-IPC-Server", daemon=True)
     t.start()

@@ -374,8 +374,8 @@ for ($j = 0; $j -lt 30; $j++) {{
 Start-Sleep -Milliseconds 1200
 
 # Clear any PyInstaller environment variables so new process performs a clean extraction
-Remove-Item -Path "Env:\_MEIPASS2" -ErrorAction SilentlyContinue
-Remove-Item -Path "Env:\_MEIPASS" -ErrorAction SilentlyContinue
+Remove-Item -Path "Env:\\_MEIPASS2" -ErrorAction SilentlyContinue
+Remove-Item -Path "Env:\\_MEIPASS" -ErrorAction SilentlyContinue
 $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
 
 # Launch updated application

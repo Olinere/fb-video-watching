@@ -89,6 +89,33 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
         # Suppress noisy console log messages
         pass
 
+    def _validate_target_url(self, target_url: Optional[str]) -> bool:
+        """Validate target URL: strictly reject non-HTTP schemes (prevent LFI) and metadata SSRF."""
+        if not target_url:
+            self.send_error(400, "Missing target url parameter")
+            return False
+
+        try:
+            target_parsed = urllib.parse.urlparse(target_url)
+        except Exception:
+            self.send_error(400, "Malformed URL")
+            return False
+
+        if target_parsed.scheme.lower() not in ("http", "https") or not target_parsed.netloc:
+            self.send_error(400, "Invalid URL scheme: only http and https are permitted")
+            return False
+
+        target_host = (target_parsed.hostname or "").lower()
+        if target_host in ("169.254.169.254", "metadata.google.internal", "100.100.100.200"):
+            self.send_error(403, "Access to metadata services is blocked")
+            return False
+
+        if target_host in ("127.0.0.1", "localhost") and target_parsed.port == self.server.server_address[1]:
+            self.send_error(400, "Self-referential proxy loops are blocked")
+            return False
+
+        return True
+
     def do_HEAD(self):
         StreamProxyServer.get_instance().mark_active()
         parsed = urllib.parse.urlparse(self.path)
@@ -108,8 +135,7 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
         target_url = qs.get("url", [None])[0]
         referer = qs.get("referer", [None])[0]
 
-        if not target_url:
-            self.send_error(400, "Missing target url parameter")
+        if not self._validate_target_url(target_url):
             return
 
         if parsed.path.endswith("stream.mp4"):
@@ -136,8 +162,7 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
         target_url = qs.get("url", [None])[0]
         referer = qs.get("referer", [None])[0]
 
-        if not target_url:
-            self.send_error(400, "Missing target url parameter")
+        if not self._validate_target_url(target_url):
             return
 
         if parsed.path.endswith("playlist.m3u8"):
@@ -214,7 +239,6 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
         except Exception as e:
@@ -244,7 +268,6 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "video/mp2t")
             self.send_header("Content-Length", str(len(clean_data)))
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(clean_data)
         except Exception as e:
@@ -305,7 +328,6 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(req_end - req_start + 1))
             elif total_len > 0:
                 self.send_header("Content-Length", str(total_len))
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
         except Exception:
             return
@@ -410,6 +432,17 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
                 req_end = int(parts[1])
             is_partial = True
 
+        if total_len > 0:
+            if req_start >= total_len:
+                try:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_len}")
+                    self.end_headers()
+                except Exception:
+                    pass
+                return
+            req_end = min(req_end, total_len - 1)
+
         try:
             self.send_response(206 if is_partial else 200)
             self.send_header("Content-Type", mime_type)
@@ -417,7 +450,6 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
             if is_partial and total_len > 0:
                 self.send_header("Content-Range", f"bytes {req_start}-{req_end}/{total_len}")
             self.send_header("Content-Length", str(req_end - req_start + 1))
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
         except Exception:
             return
@@ -425,13 +457,15 @@ class StreamProxyHandler(http.server.BaseHTTPRequestHandler):
         if head_only:
             return
 
+        proxy_inst = StreamProxyServer.get_instance()
         try:
             for chunk in tg_mgr.stream_media_range(channel, msg_id, req_start, req_end, account=account):
+                proxy_inst.mark_active()
                 self.wfile.write(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as exc:
-            logger.debug("Error in Telegram stream proxy: %s", exc)
+            logger.warning("Error in Telegram stream proxy: %s", exc)
 
 
 class StreamProxyServer:

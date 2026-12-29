@@ -42,6 +42,10 @@ def main() -> None:
         "action": launch_request.action or "focus",
         "items": list(launch_request.items),
         "privacy": launch_request.privacy,
+        "cookie": launch_request.cookie,
+        "ua": launch_request.ua,
+        "referer": launch_request.referer,
+        "title": launch_request.title,
     }
     if send_to_existing_instance(payload):
         if launch_request.items:
@@ -131,8 +135,14 @@ def main() -> None:
         action = payload.get("action", "play")
         items = payload.get("items", [])
         privacy = payload.get("privacy", False)
+        cookie = payload.get("cookie", "")
+        ua = payload.get("ua", "")
+        referer = payload.get("referer", "")
+        title = payload.get("title", "")
         if privacy and not app.persistence_policy.is_enabled():
             app.persistence_policy.enabled = True
+            if hasattr(app, "youtube_sync") and app.youtube_sync:
+                app.youtube_sync.purge_active_session_and_checkpoint()
             root.after(0, lambda: app.gui.set_privacy_state(True))
         def _dispatch() -> None:
             from main.platform_utils import bring_window_to_front
@@ -142,7 +152,13 @@ def main() -> None:
                     for item in items:
                         app.handle_add_to_queue(item)
                 else:
-                    app.handle_play_request(items[0])
+                    app.handle_play_request(
+                        items[0],
+                        cookie=cookie,
+                        ua=ua,
+                        referer=referer,
+                        title=title,
+                    )
                     for item in items[1:]:
                         app.handle_add_to_queue(item)
         root.after(0, _dispatch)
@@ -157,7 +173,13 @@ def main() -> None:
                 for item in launch_request.items:
                     app.handle_add_to_queue(item)
             else:
-                app.handle_play_request(launch_request.items[0])
+                app.handle_play_request(
+                    launch_request.items[0],
+                    cookie=launch_request.cookie,
+                    ua=launch_request.ua,
+                    referer=launch_request.referer,
+                    title=launch_request.title,
+                )
                 for item in launch_request.items[1:]:
                     app.handle_add_to_queue(item)
         root.after(0, _consume_launch_request)
@@ -166,6 +188,13 @@ def main() -> None:
         root.mainloop()
     finally:
         stop_ipc_server()
+        # Window is already withdrawn & destroyed (0ms visible delay): let best-effort
+        # YouTube exit watchtime ping complete cleanly (bounded <= 2.5s) before process exit.
+        if hasattr(app, "youtube_sync") and app.youtube_sync:
+            try:
+                app.youtube_sync.wait_for_exit_flush(timeout=2.5)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

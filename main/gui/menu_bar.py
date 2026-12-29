@@ -1,23 +1,42 @@
 """
 Themed MenuBar for FB Video Watcher.
 Provides a modern in-window desktop Menu Bar that harmonizes completely
-with Dark and Light themes, eliminating the glaring white Win32 non-client menubar.
+with Dark and Light themes across pluggable UI styles ('classic', 'glass'),
+eliminating the glaring white Win32 non-client menubar.
 """
 
 import tkinter as tk
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, List
+
+from main.design_tokens import (
+    DEFAULT_STYLE_ID,
+    ThemeStyleSpec,
+    contrast_text_color,
+    get_style_spec,
+    is_light_palette,
+)
 
 
 class ThemedMenuBar(tk.Frame):
     """
     Sleek themed menu bar rendered in the window client area.
     Eliminates the glaring white Windows Win32 non-client menubar strip
-    by drawing directly with the application theme colors.
+    by drawing directly with the active design tokens.
     """
 
-    def __init__(self, master: tk.Tk, colors: Dict[str, str], **kwargs):
-        super().__init__(master, bg=colors.get("surface", "#1e1e1e"), bd=0, height=28, **kwargs)
-        self.colors = colors
+    def __init__(
+        self,
+        master: tk.Tk,
+        colors: Dict[str, str],
+        style_spec: Optional[ThemeStyleSpec] = None,
+        **kwargs,
+    ):
+        self._style_spec: ThemeStyleSpec = style_spec or get_style_spec(DEFAULT_STYLE_ID)
+        self.colors: Dict[str, str] = colors
+        surface_col, _, border_col = self._resolve_chrome_colors(colors)
+        metrics = self._style_spec.metrics
+
+        super().__init__(master, bg=surface_col, bd=0, height=metrics.menubar_height, **kwargs)
         self._buttons: List[tk.Label] = []
         self._menus: Dict[tk.Label, tk.Menu] = {}
         self._btn_by_menu: Dict[tk.Menu, tk.Label] = {}
@@ -25,11 +44,11 @@ class ThemedMenuBar(tk.Frame):
         self._menu_open: bool = False
 
         # Bottom separator border
-        self._sep = tk.Frame(self, bg=colors.get("border", "#2d2d2d"), height=1)
+        self._sep = tk.Frame(self, bg=border_col, height=metrics.hairline_px)
         self._sep.pack(side=tk.BOTTOM, fill=tk.X)
 
         # Container for menu buttons
-        self._btn_container = tk.Frame(self, bg=colors.get("surface", "#1e1e1e"))
+        self._btn_container = tk.Frame(self, bg=surface_col)
         self._btn_container.pack(side=tk.LEFT, fill=tk.Y)
 
         # Global click to close
@@ -39,16 +58,29 @@ class ThemedMenuBar(tk.Frame):
         except Exception:
             pass
 
+    def _resolve_chrome_colors(self, colors: Dict[str, str]):
+        """Resolve (surface, fg, border) with luminance-aware fallback from active style."""
+        fallback_mode = "light" if is_light_palette(colors) else "dark"
+        fallback = self._style_spec.palettes[fallback_mode]
+        surface_col = colors.get("surface", fallback["surface"])
+        fg_col = colors.get("fg", fallback["fg"])
+        border_col = colors.get("separator", colors.get("border", fallback["border"]))
+        return surface_col, fg_col, border_col
+
     def add_cascade(self, label: str, menu: tk.Menu, **kwargs) -> tk.Label:
         """Add a top-level cascade menu button to the menu bar."""
+        surface_col, fg_col, _ = self._resolve_chrome_colors(self.colors)
+        metrics = self._style_spec.metrics
+        body_font = self._style_spec.typography.body
+
         btn = tk.Label(
             self._btn_container,
             text=f" {label} ",
-            bg=self.colors.get("surface", "#1e1e1e"),
-            fg=self.colors.get("fg", "#e0e0e0"),
-            font=("Segoe UI", 9),
-            padx=8,
-            pady=3,
+            bg=surface_col,
+            fg=fg_col,
+            font=body_font,
+            padx=metrics.menubar_pad_x,
+            pady=metrics.menubar_pad_y,
             cursor="hand2",
         )
         btn.pack(side=tk.LEFT)
@@ -64,14 +96,15 @@ class ThemedMenuBar(tk.Frame):
         return btn
 
     def style_menu(self, menu: tk.Menu) -> None:
-        """Apply active theme palette to a dropdown menu and its cascades."""
+        """Apply active theme palette and typography to a dropdown menu and its cascades."""
         if not menu or not isinstance(menu, tk.Menu):
             return
         try:
-            accent = self.colors.get("accent", "#00d2ff")
-            active_fg = "#000000" if str(accent).lower() in ["#00d2ff", "#00bcd4", "#ffffff", "#00e5ff", "#4cc2ff"] else "#ffffff"
-            surface_col = self.colors.get("surface", "#ffffff" if self.colors.get("bg", "") == "#f3f3f3" else "#1e1e1e")
-            fg_col = self.colors.get("fg", "#1a1a1a" if surface_col == "#ffffff" else "#e0e0e0")
+            fallback_mode = "light" if is_light_palette(self.colors) else "dark"
+            fallback = self._style_spec.palettes[fallback_mode]
+            accent = self.colors.get("accent", fallback["accent"])
+            active_fg = self.colors.get("accent_fg") or contrast_text_color(accent)
+            surface_col, fg_col, _ = self._resolve_chrome_colors(self.colors)
             menu.configure(
                 bg=surface_col,
                 fg=fg_col,
@@ -80,7 +113,7 @@ class ThemedMenuBar(tk.Frame):
                 activeborderwidth=0,
                 bd=1,
                 relief=tk.SOLID,
-                font=("Segoe UI", 9),
+                font=self._style_spec.typography.body,
             )
             last = menu.index("end")
             if last is not None:
@@ -101,12 +134,13 @@ class ThemedMenuBar(tk.Frame):
             if self._active_btn != btn:
                 self._open_menu(btn)
         else:
-            btn.configure(bg=self.colors.get("surface_variant", "#2a2a2a"))
+            fallback_mode = "light" if is_light_palette(self.colors) else "dark"
+            fallback = self._style_spec.palettes[fallback_mode]
+            btn.configure(bg=self.colors.get("surface_variant", fallback["surface_variant"]))
 
     def _on_btn_leave(self, btn: tk.Label) -> None:
         if not self._menu_open or self._active_btn != btn:
-            surface_col = self.colors.get("surface", "#ffffff" if self.colors.get("bg", "") == "#f3f3f3" else "#1e1e1e")
-            fg_col = self.colors.get("fg", "#1a1a1a" if surface_col == "#ffffff" else "#e0e0e0")
+            surface_col, fg_col, _ = self._resolve_chrome_colors(self.colors)
             btn.configure(bg=surface_col, fg=fg_col)
 
     def _on_btn_click(self, btn: tk.Label) -> None:
@@ -121,11 +155,13 @@ class ThemedMenuBar(tk.Frame):
         if not menu:
             return
 
+        fallback_mode = "light" if is_light_palette(self.colors) else "dark"
+        fallback = self._style_spec.palettes[fallback_mode]
         self._active_btn = btn
         self._menu_open = True
         btn.configure(
-            bg=self.colors.get("surface_variant", "#2a2a2a"),
-            fg=self.colors.get("accent", "#00d2ff"),
+            bg=self.colors.get("surface_variant", fallback["surface_variant"]),
+            fg=self.colors.get("accent", fallback["accent"]),
         )
 
         # Position right beneath the button
@@ -145,8 +181,7 @@ class ThemedMenuBar(tk.Frame):
                     menu.unpost()
                 except Exception:
                     pass
-            surface_col = self.colors.get("surface", "#ffffff" if self.colors.get("bg", "") == "#f3f3f3" else "#1e1e1e")
-            fg_col = self.colors.get("fg", "#1a1a1a" if surface_col == "#ffffff" else "#e0e0e0")
+            surface_col, fg_col, _ = self._resolve_chrome_colors(self.colors)
             self._active_btn.configure(bg=surface_col, fg=fg_col)
             self._active_btn = None
         self._menu_open = False
@@ -157,20 +192,29 @@ class ThemedMenuBar(tk.Frame):
             if w not in self._buttons and w != self and w != self._btn_container:
                 self.close_active_menu()
 
-    def apply_theme(self, colors: Dict[str, str]) -> None:
-        """Dynamically re-theme menu bar and all cascade dropdown menus."""
+    def apply_theme(
+        self,
+        colors: Dict[str, str],
+        style_spec: Optional[ThemeStyleSpec] = None,
+    ) -> None:
+        """Dynamically re-theme menu bar, metrics, and all cascade dropdown menus."""
+        if style_spec is not None:
+            self._style_spec = style_spec
         self.colors = colors
-        surface_col = colors.get("surface", "#ffffff" if colors.get("bg", "") == "#f3f3f3" else "#1e1e1e")
-        fg_col = colors.get("fg", "#1a1a1a" if surface_col == "#ffffff" else "#e0e0e0")
-        border_col = colors.get("border", "#d1d1d1" if surface_col == "#ffffff" else "#2d2d2d")
+        surface_col, fg_col, border_col = self._resolve_chrome_colors(colors)
+        metrics = self._style_spec.metrics
+        body_font = self._style_spec.typography.body
 
-        self.configure(bg=surface_col)
-        self._sep.configure(bg=border_col)
+        self.configure(bg=surface_col, height=metrics.menubar_height)
+        self._sep.configure(bg=border_col, height=metrics.hairline_px)
         self._btn_container.configure(bg=surface_col)
         for b in self._buttons:
             b.configure(
                 bg=surface_col,
                 fg=fg_col,
+                font=body_font,
+                padx=metrics.menubar_pad_x,
+                pady=metrics.menubar_pad_y,
             )
             m = self._menus.get(b)
             if m:

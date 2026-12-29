@@ -143,6 +143,7 @@ class ResolvedVideo:
     canonical_url: Optional[str] = None
     subtitles: Optional[Dict[str, Any]] = None
     automatic_captions: Optional[Dict[str, Any]] = None
+    remote_resume_ms: Optional[int] = None  # Synced resume position from platform (if enabled)
 
 
 # --- Custom Domain Exceptions ---

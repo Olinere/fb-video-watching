@@ -123,10 +123,23 @@ def validate_subtitle_file(file_path: Union[str, Path]) -> Tuple[bool, str, str]
         return False, "File nhị phân", "File chứa dữ liệu nhị phân, không phải định dạng văn bản phụ đề."
 
     for enc in encodings:
+        # Guard against interpreting pure ASCII/UTF-8 byte streams as bogus UTF-16 CJK ideographs
+        if enc == "utf-16" and not (raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw):
+            continue
+
         try:
             content = raw.decode(enc)
             break
-        except (UnicodeDecodeError, LookupError):
+        except UnicodeDecodeError as e:
+            # Handle multi-byte character boundary truncation at buffer edge (e.g. 64KB slice)
+            if size > read_bytes and e.reason == "unexpected end of data" and e.start > 0:
+                try:
+                    content = raw[:e.start].decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            continue
+        except LookupError:
             continue
 
     if content is None:

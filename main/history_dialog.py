@@ -58,9 +58,11 @@ class HistoryDialog:
         except Exception:
             pass
 
-        # Apply dark titlebar if applicable
+        # Apply dark titlebar & Glass chrome if applicable
         is_dark = (self.theme.current_theme == "dark")
         set_windows_dark_titlebar(self.top, dark=is_dark)
+        if hasattr(self.theme, "apply_window_chrome"):
+            self.theme.apply_window_chrome(self.top, alpha=0.93, backdrop="acrylic")
 
         self._all_entries: List[Dict[str, Any]] = []
         self._filtered_entries: List[Dict[str, Any]] = []

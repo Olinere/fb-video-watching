@@ -8,12 +8,14 @@ Guarantees long-term stability: no freezes, no RAM leaks, no SQLite thread block
 import concurrent.futures
 import gc
 import logging
+import os
 import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, filedialog
 from typing import Optional, Callable, Dict, Any, Tuple
+import urllib.parse
 
 from main.thread_pool import DaemonThreadPoolExecutor
 
@@ -23,6 +25,7 @@ from main.constants import (
     CLIPBOARD_POLL_INTERVAL_MS,
     HEALTH_SUGGESTION_COOLDOWN_SECONDS,
     MAX_QUEUE_ITEMS,
+    YOUTUBE_SYNC_STARTUP_DRAIN_DELAY_MS,
 )
 from main.settings import SettingsManager
 from main.theme import ThemeManager
@@ -46,6 +49,11 @@ from main.queue_persistence import QueuePersistence
 from main.privacy_session import RuntimePersistencePolicy
 from main.playback_profiles import resolve_profile, source_domain
 from main.playback_health import PlaybackHealthMonitor
+from main.youtube_sync import (
+    YouTubeWatchSyncManager,
+    extract_youtube_url_timestamp_ms,
+    build_youtube_timestamp_url,
+)
 
 logger = logging.getLogger("FBVideoWatcher")
 
@@ -69,7 +77,12 @@ class Application:
         # 1. Initialize Settings, Theme, and History managers
         self.settings = settings_mgr or SettingsManager()
         initial_theme = self.settings.get("ui", "theme", default="system")
-        self.theme = ThemeManager(self.root, initial_theme=initial_theme)
+        initial_style = self.settings.get("ui", "theme_style", default="classic")
+        self.theme = ThemeManager(
+            self.root,
+            initial_theme=initial_theme,
+            initial_style=initial_style,
+        )
         self.history = history_mgr or HistoryManager()
         self.queue = PlaybackQueue(
             max_items=MAX_QUEUE_ITEMS,
@@ -130,6 +143,14 @@ class Application:
             thread_name_prefix="fbw-worker",
         )
 
+        # 3b. Opt-In Event-Driven YouTube Watch Progress Sync (default OFF, 0 heartbeat)
+        self.youtube_sync = YouTubeWatchSyncManager(
+            settings_getter=self.settings.get,
+            persistence_policy=self.persistence_policy,
+            executor=self.executor,
+            config_dir=self.settings.config_dir,
+        )
+
         # 4. State tracking for Stream Re-resolution & Stability
         self._original_url: Optional[str] = None
         self._current_stream_url: Optional[str] = None
@@ -138,12 +159,14 @@ class Application:
         self._active_future: Optional[concurrent.futures.Future] = None
         self._resolving_url: Optional[str] = None
         self._consecutive_healthy_play_ticks = 0
+        self._last_ui_tick_time = 0.0
 
         # Periodic timer identifiers
         self._ui_timer_id = None
         self._maint_timer_id = None
         self._clip_timer_id = None
         self._seek_cleanup_timer_id = None
+        self._yt_sync_drain_timer_id = None
         self._is_shutting_down = False
 
         # Install safe Tcl bgerror suppression to eliminate benign teardown spam
@@ -199,13 +222,19 @@ class Application:
             on_bulk_import_queue=self.handle_bulk_add_to_queue,
             on_bulk_replace_and_play=self.handle_bulk_replace_and_play,
             on_queue_persist_toggle=self.handle_queue_persist_toggle,
+            on_copy_url_at_time=self.handle_copy_url_at_current_time,
+            on_open_in_browser_at_time=self.handle_open_in_browser_at_current_time,
+            on_youtube_history_request=self.handle_open_youtube_history,
         )
         self.gui.set_privacy_state(self.persistence_policy.is_enabled())
         if hasattr(self.gui, "refresh_queue"):
             self.gui.refresh_queue(self.queue.snapshot())
         self.gui.set_loop_state(self._is_loop_enabled)
-        # Gán callback dọn bộ nhớ để gui.py dùng khi đóng SettingsDialog
+        # Gán callback dọn bộ nhớ và playlist resolver cho GUI
         self.gui._trim_memory_if_possible = self._trim_memory_if_possible
+        self.gui._privacy_enabled_getter = self.persistence_policy.is_enabled
+        self.gui._resolve_collection_fn = self._resolve_collection_for_bulk
+        self.gui._executor = self.executor
 
         # 6. Initialize VLC Player embedded in video container
         try:
@@ -276,6 +305,16 @@ class Application:
         # 13. Background check for updates (non-blocking)
         self.root.after(4000, lambda: threading.Thread(target=self._background_check_update, daemon=True).start())
 
+        # 13b. Drain any pending YouTube watch sync checkpoints from previous crash/offline session
+        if self.youtube_sync.is_enabled():
+            try:
+                self._yt_sync_drain_timer_id = self.root.after(
+                    YOUTUBE_SYNC_STARTUP_DRAIN_DELAY_MS,
+                    self._trigger_youtube_sync_startup_drain,
+                )
+            except Exception:
+                self._yt_sync_drain_timer_id = None
+
         # 14. Dọn sạch tàn dư file cũ từ lần cập nhật trước (background thread - không ảnh hưởng startup)
         threading.Thread(target=self._cleanup_on_startup, daemon=True).start()
 
@@ -292,7 +331,7 @@ class Application:
     def destroy(self) -> None:
         """Cleanly cancel all pending timers, release executor and application resources."""
         self._is_shutting_down = True
-        for tid_name in ("_ui_timer_id", "_maint_timer_id", "_clip_timer_id", "_seek_cleanup_timer_id", "_network_retry_timer_id"):
+        for tid_name in ("_ui_timer_id", "_maint_timer_id", "_clip_timer_id", "_seek_cleanup_timer_id", "_network_retry_timer_id", "_yt_sync_drain_timer_id"):
             tid = getattr(self, tid_name, None)
             if tid is not None:
                 try:
@@ -355,7 +394,9 @@ class Application:
             state = self.player.state
 
             # Continuously track latest valid playback position and duration
-            if current_ms > 0:
+            if state in ("playing", "paused") and current_ms >= 0:
+                self._last_known_playback_pos_ms = current_ms
+            elif current_ms > 0:
                 self._last_known_playback_pos_ms = current_ms
             if duration_ms > 0:
                 self._last_known_duration_ms = duration_ms
@@ -426,13 +467,27 @@ class Application:
                 if self._consecutive_healthy_play_ticks >= int(30000 / UI_UPDATE_INTERVAL_MS):
                     self._re_resolve_attempts = 0
 
+                # Track real active watch time for YouTube sync (O(1), 0 network, 0 disk)
+                now = time.monotonic()
+                dt_sec = (
+                    (now - self._last_ui_tick_time)
+                    if self._last_ui_tick_time > 0.0
+                    else (UI_UPDATE_INTERVAL_MS / 1000.0)
+                )
+                self._last_ui_tick_time = now
+                if hasattr(self, "youtube_sync") and self.youtube_sync:
+                    self.youtube_sync.record_play_tick(
+                        current_ms / 1000.0,
+                        (duration_ms / 1000.0) if duration_ms > 0 else None,
+                        dt_sec,
+                    )
+
                 # A-B Repeat loop check: loop back to Point A when Point B is reached
                 if self._ab_point_a is not None and self._ab_point_b is not None:
                     if current_ms >= self._ab_point_b or current_ms < max(0, self._ab_point_a - 1500):
                         self.player.seek_to(self._ab_point_a)
 
                 # Throttled async position autosave: at most once every 5 seconds
-                now = time.monotonic()
                 if (
                     self._original_url
                     and current_ms > 5000
@@ -449,8 +504,15 @@ class Application:
                             current_ms,
                             duration_ms,
                         )
+                        if hasattr(self, "youtube_sync") and self.youtube_sync and self.youtube_sync.is_enabled():
+                            self.executor.submit(
+                                self.youtube_sync.save_crash_checkpoint,
+                                current_ms,
+                                duration_ms,
+                            )
             else:
                 self._consecutive_healthy_play_ticks = 0
+                self._last_ui_tick_time = 0.0
 
         # VLC position needs smooth updates only while playing.  Polling at a
         # lower rate while idle avoids waking the main thread unnecessarily
@@ -540,6 +602,9 @@ class Application:
         current_pos = int(raw) if isinstance(raw, (int, float)) else 0
         last_pos = getattr(self, "_last_known_playback_pos_ms", 0)
         last_pos_int = int(last_pos) if isinstance(last_pos, (int, float)) else 0
+        state = getattr(self.player, "state", None) if self.player else None
+        if state in ("playing", "paused") and current_pos >= 0:
+            return current_pos
         return max(current_pos, last_pos_int)
 
     def _get_effective_playback_duration(self) -> int:
@@ -552,7 +617,14 @@ class Application:
         resolved_dur_int = int(resolved_dur) if isinstance(resolved_dur, (int, float)) else 0
         return max(raw_dur, last_dur_int, resolved_dur_int)
 
-    def handle_play_request(self, url: str) -> None:
+    def handle_play_request(
+        self,
+        url: str,
+        cookie: Optional[str] = None,
+        ua: Optional[str] = None,
+        referer: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> None:
         """Handle URL play request from user (resolves via background thread)."""
         if not self.player:
             messagebox.showwarning("VLC chưa sẵn sàng", "VLC engine chưa khởi động được.")
@@ -613,9 +685,10 @@ class Application:
                 queue_item = existing
             elif len(self.queue) > 0:
                 try:
+                    effective_title = title.strip() if (title and isinstance(title, str) and title.strip()) else url
                     queue_item = self.queue_controller.add_url(
                         url,
-                        title=url,
+                        title=effective_title,
                         privacy_only=self.persistence_policy.is_enabled(),
                     )
                 except (OverflowError, ValueError) as exc:
@@ -624,9 +697,10 @@ class Application:
             else:
                 self.queue.clear()
                 try:
+                    effective_title = title.strip() if (title and isinstance(title, str) and title.strip()) else url
                     queue_item = self.queue_controller.add_url(
                         url,
-                        title=url,
+                        title=effective_title,
                         privacy_only=self.persistence_policy.is_enabled(),
                     )
                 except (OverflowError, ValueError) as exc:
@@ -647,10 +721,13 @@ class Application:
         # Chụp lại mốc thời gian đang xem dở vào _session_resume_pos_ms và bảo toàn mốc RAM.
         is_same_url = (self._original_url == url)
         effective_pos = self._get_effective_playback_position()
+        effective_dur = self._get_effective_playback_duration()
         if is_same_url:
             if effective_pos > 3000 and self._session_resume_pos_ms is None:
                 self._session_resume_pos_ms = effective_pos
         else:
+            if self._original_url and hasattr(self, "youtube_sync") and self.youtube_sync:
+                self.youtube_sync.finish_video(effective_pos, effective_dur, natural_end=False)
             self._session_resume_pos_ms = None
             self._last_known_playback_pos_ms = 0
             self._last_known_duration_ms = 0
@@ -691,21 +768,65 @@ class Application:
         self._resolving_url = url
 
         cookie_file = self.settings.get("advanced", "cookie_file", default="")
+        temp_ipc_cookie_file = None
+        if cookie:
+            try:
+                import tempfile
+                parsed_u = urllib.parse.urlparse(url)
+                domain = (parsed_u.hostname or "").strip().lower()
+                if domain and not any(ch in domain for ch in ("\r", "\n", "\t", "\x00")):
+                    sanitized_pairs = []
+                    for pair in cookie.split(";"):
+                        pair = pair.strip()
+                        if "=" in pair:
+                            k, v = pair.split("=", 1)
+                            k = k.strip()
+                            v = v.strip()
+                            if (
+                                k
+                                and v
+                                and not any(ch in k for ch in ("\r", "\n", "\t", "\x00", " "))
+                                and not any(ch in v for ch in ("\r", "\n", "\t", "\x00"))
+                            ):
+                                sanitized_pairs.append((k, v))
+                    if sanitized_pairs:
+                        fd, temp_ipc_cookie_file = tempfile.mkstemp(prefix="fbw_ipc_cookie_", suffix=".txt")
+                        with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                            cf.write("# Netscape HTTP Cookie File\n")
+                            exp_ts = int(time.time()) + 86400
+                            for k, v in sanitized_pairs:
+                                cf.write(f".{domain}\tTRUE\t/\tTRUE\t{exp_ts}\t{k}\t{v}\n")
+                        cookie_file = temp_ipc_cookie_file
+            except Exception as c_exc:
+                logger.warning("Không thể tạo file cookie tạm từ IPC: %s", c_exc)
+
         profile = resolve_profile(self.settings.settings, url)
         max_height = profile.max_height
         sub_cfg = self.settings.get("subtitle", default={})
 
         # Submit resolution task to background thread pool (including background subtitle resolution)
+        yt_sync_arg = (
+            self.youtube_sync
+            if (
+                hasattr(self, "youtube_sync")
+                and self.youtube_sync
+                and self.youtube_sync.is_enabled()
+                and self.settings.get("playback", "resume_playback", default=True)
+            )
+            else None
+        )
         future = self.executor.submit(
             self._resolve_stream_and_subtitles,
             url=url,
             cookie_file=cookie_file if cookie_file else None,
             max_height=max_height,
             sub_cfg=sub_cfg,
+            user_agent=ua,
+            youtube_sync=yt_sync_arg,
         )
         self._active_future = future
         future.add_done_callback(
-            lambda f: self.root.after(0, lambda: self._on_resolve_completed(f, url))
+            lambda f: self.root.after(0, lambda: self._on_resolve_completed(f, url, temp_ipc_cookie_file))
         )
 
     @staticmethod
@@ -714,13 +835,30 @@ class Application:
         cookie_file: Optional[str],
         max_height: Optional[int],
         sub_cfg: Optional[dict] = None,
+        user_agent: Optional[str] = None,
+        youtube_sync: Optional[Any] = None,
     ) -> Tuple[Any, Optional[str]]:
         """Worker task: resolve media stream and prepare subtitles completely off the UI thread."""
         resolved = resolve_facebook_url(
             url=url,
             cookie_file=cookie_file,
             max_height=max_height,
+            user_agent=user_agent,
         )
+        if (
+            youtube_sync is not None
+            and not getattr(resolved, "is_live", False)
+            and extract_youtube_url_timestamp_ms(url) is None
+        ):
+            try:
+                remote_ms = youtube_sync.fetch_inbound_resume_ms(
+                    url,
+                    duration_sec=getattr(resolved, "duration", None),
+                )
+                if remote_ms is not None and hasattr(resolved, "remote_resume_ms"):
+                    resolved.remote_resume_ms = remote_ms
+            except Exception as exc:
+                logger.debug("Lỗi lấy mốc xem tiếp từ YouTube (fail-soft): %s", exc)
         active_sub_file = None
         if isinstance(sub_cfg, dict) and sub_cfg.get("enabled", True):
             try:
@@ -849,6 +987,14 @@ class Application:
         except Exception as exc:
             self.gui.show_error(f"Không thể thêm playlist: {exc}")
 
+    def _resolve_collection_for_bulk(self, url: str):
+        """Worker callback for BulkImportDialog to expand playlist URLs using configured cookies."""
+        cookie_file = self.settings.get("advanced", "cookie_file", default="")
+        return resolve_collection(
+            url=url,
+            cookie_file=cookie_file if cookie_file else None,
+        )
+
     def handle_bulk_add_to_queue(self, parsed_items: list) -> None:
         """Add multiple parsed video items to queue without clearing existing items."""
         if not parsed_items:
@@ -856,14 +1002,23 @@ class Application:
         items = [
             QueueItem(
                 source_url=p.url,
+                content_id=getattr(p, "content_id", None),
                 source_name=p.source_name,
                 title=p.description if p.description else p.url,
+                duration_ms=getattr(p, "duration_ms", None),
                 description=p.description,
                 privacy_only=self.persistence_policy.is_enabled(),
             )
             for p in parsed_items
         ]
-        self.queue.add_many(items)
+        try:
+            self.queue.add_many(items)
+        except (OverflowError, ValueError) as exc:
+            self.gui.show_error(str(exc))
+            if hasattr(self.gui, "refresh_queue"):
+                self.gui.refresh_queue(self.queue.snapshot())
+            self._save_queue_if_persisted()
+            return
         if hasattr(self.gui, "refresh_queue"):
             self.gui.refresh_queue(self.queue.snapshot())
         self._save_queue_if_persisted()
@@ -878,14 +1033,23 @@ class Application:
         items = [
             QueueItem(
                 source_url=p.url,
+                content_id=getattr(p, "content_id", None),
                 source_name=p.source_name,
                 title=p.description if p.description else p.url,
+                duration_ms=getattr(p, "duration_ms", None),
                 description=p.description,
                 privacy_only=self.persistence_policy.is_enabled(),
             )
             for p in parsed_items
         ]
-        self.queue.add_many(items)
+        try:
+            self.queue.add_many(items)
+        except (OverflowError, ValueError) as exc:
+            self.gui.show_error(str(exc))
+            if hasattr(self.gui, "refresh_queue"):
+                self.gui.refresh_queue(self.queue.snapshot())
+            self._save_queue_if_persisted()
+            return
         if hasattr(self.gui, "refresh_queue"):
             self.gui.refresh_queue(self.queue.snapshot())
         self._save_queue_if_persisted()
@@ -986,6 +1150,14 @@ class Application:
             ):
                 return
             self.persistence_policy.enabled = True
+            if hasattr(self, "youtube_sync") and self.youtube_sync:
+                self.youtube_sync.purge_active_session_and_checkpoint()
+            if hasattr(self, "_youtube_history_dialog") and self._youtube_history_dialog is not None:
+                try:
+                    self._youtube_history_dialog._on_close()
+                except Exception:
+                    pass
+                self._youtube_history_dialog = None
         else:
             self.persistence_policy.enabled = False
         self.gui.set_privacy_state(self.persistence_policy.is_enabled())
@@ -1047,6 +1219,13 @@ class Application:
             self._consecutive_resyncs = 0
             if self._original_url:
                 effective_pos = self._get_effective_playback_position()
+                effective_dur = self._get_effective_playback_duration()
+                if hasattr(self, "youtube_sync") and self.youtube_sync:
+                    self.youtube_sync.sync_on_error_or_freeze(
+                        effective_pos,
+                        effective_dur,
+                        is_network_error=False,
+                    )
                 if effective_pos > 3000:
                     self._session_resume_pos_ms = effective_pos
                 self.root.after(100, lambda: self.handle_play_request(self._original_url))
@@ -1079,8 +1258,18 @@ class Application:
         finally:
             self._queue_transition = False
 
-    def _on_resolve_completed(self, future: concurrent.futures.Future, original_url: str) -> None:
+    def _on_resolve_completed(
+        self,
+        future: concurrent.futures.Future,
+        original_url: str,
+        temp_cookie_file: Optional[str] = None,
+    ) -> None:
         """Callback invoked on Main Thread when resolution completes."""
+        if temp_cookie_file:
+            try:
+                os.remove(temp_cookie_file)
+            except Exception:
+                pass
         if self._is_shutting_down:
             return
 
@@ -1255,18 +1444,40 @@ class Application:
             self._active_future = None
             self._resolving_url = None
 
-        # Check for in-session network recovery position or saved history position to resume
+        # Check for in-session network recovery, URL &t=, or saved local/YouTube resume position
+        resume_target_ms = 0
+        url_ts_ms = extract_youtube_url_timestamp_ms(original_url)
         if self._session_resume_pos_ms and self._session_resume_pos_ms > 3000:
-            target_pos = self._session_resume_pos_ms
-            logger.info("Khôi phục phiên phát sau khi kết nối lại mạng tại: %d ms", target_pos)
-            self.root.after(100, lambda: self._perform_resume_seek(original_url, target_pos))
+            resume_target_ms = self._session_resume_pos_ms
+            logger.info("Khôi phục phiên phát sau khi kết nối lại mạng tại: %d ms", resume_target_ms)
+            self.root.after(100, lambda t=resume_target_ms: self._perform_resume_seek(original_url, t))
+        elif url_ts_ms is not None:
+            # Respect explicit URL &t= (including t=0s to start from beginning)
+            resume_target_ms = url_ts_ms
+            if url_ts_ms > 0:
+                logger.info("Nhảy tới mốc thời gian từ liên kết YouTube (&t=): %d ms", url_ts_ms)
+                self.root.after(150, lambda t=url_ts_ms: self._perform_resume_seek(original_url, t))
         elif (
             self.persistence_policy.allow_resume_write()
             and self.settings.get("playback", "resume_playback", default=True)
         ):
-            saved_pos = self.history.get_last_position(original_url)
-            if saved_pos and saved_pos > 5000:
-                self.root.after(200, lambda: self._perform_resume_seek(original_url, saved_pos))
+            saved_pos = self.history.get_last_position(original_url) or 0
+            remote_pos = getattr(resolved, "remote_resume_ms", None) or 0
+            best_pos = max(int(saved_pos), int(remote_pos))
+            if best_pos > 5000:
+                resume_target_ms = best_pos
+                if remote_pos > saved_pos:
+                    logger.info("Đồng bộ mốc xem tiếp từ YouTube: %d ms (local=%d ms)", remote_pos, saved_pos)
+                self.root.after(200, lambda t=best_pos: self._perform_resume_seek(original_url, t))
+
+        # Start/preserve YouTube watch progress tracking session (0 network, O(1))
+        if hasattr(self, "youtube_sync") and self.youtube_sync:
+            self.youtube_sync.start_video(
+                url=original_url,
+                duration_sec=getattr(resolved, "duration", None),
+                is_live=bool(getattr(resolved, "is_live", False)),
+                initial_pos_sec=resume_target_ms / 1000.0,
+            )
 
         # Kích hoạt dọn rác sau 2 giây (đảm bảo VLC đã buffer xong mới dọn)
         self.root.after(2000, lambda: self.executor.submit(self._post_task_cleanup))
@@ -1474,17 +1685,33 @@ class Application:
             self.player.toggle_play_pause()
             self.gui.show_osd_action("pause" if was_playing else "play")
             self.gui.set_play_pause_button_state(not was_playing)
+            if was_playing and hasattr(self, "youtube_sync") and self.youtube_sync:
+                self.youtube_sync.sync_on_pause(
+                    self._get_effective_playback_position(),
+                    self._get_effective_playback_duration(),
+                )
 
     def handle_seek_request(self, time_ms: int) -> None:
         if self.player:
             self.player.seek_to(time_ms)
+            if isinstance(time_ms, (int, float)) and not isinstance(time_ms, bool):
+                target_ms = max(0, int(time_ms))
+                self._last_known_playback_pos_ms = target_ms
+                if hasattr(self, "youtube_sync") and self.youtube_sync:
+                    self.youtube_sync.record_seek(target_ms / 1000.0)
             if self.player.state == "playing":
                 self.gui.set_play_pause_button_state(True)
             self._schedule_post_seek_cleanup()
 
     def handle_seek_relative(self, delta_seconds: int) -> None:
         if self.player:
+            cur_ms = self._get_effective_playback_position() if hasattr(self, "_get_effective_playback_position") else 0
             self.player.seek_relative(delta_seconds)
+            if isinstance(cur_ms, (int, float)) and not isinstance(cur_ms, bool):
+                target_ms = max(0, int(cur_ms) + int(delta_seconds * 1000))
+                self._last_known_playback_pos_ms = target_ms
+                if hasattr(self, "youtube_sync") and self.youtube_sync:
+                    self.youtube_sync.record_seek(target_ms / 1000.0)
             self.gui.show_osd_seek(delta_seconds)
             self._schedule_post_seek_cleanup()
 
@@ -1594,6 +1821,97 @@ class Application:
         self.handle_play_request(url)
         if resume_pos_ms > 5000:
             self.root.after(200, lambda: self._perform_resume_seek(url, resume_pos_ms))
+
+    def handle_open_youtube_history(self) -> None:
+        """Open YouTube watch history ('Xem YTB') modal. Singleton window; blocked in Privacy Mode."""
+        if not self.persistence_policy.allow_history_write():
+            self.gui.show_osd_message("🔒 Privacy Session: Lịch sử YouTube đã tạm tắt")
+            return
+        if hasattr(self, "_youtube_history_dialog") and self._youtube_history_dialog is not None:
+            try:
+                if self._youtube_history_dialog.top.winfo_exists():
+                    self._youtube_history_dialog.top.lift()
+                    self._youtube_history_dialog.top.focus_force()
+                    return
+            except Exception:
+                self._youtube_history_dialog = None
+
+        from main.youtube_history_dialog import YouTubeHistoryDialog
+        self._youtube_history_dialog = YouTubeHistoryDialog(
+            parent=self.root,
+            theme_mgr=self.theme,
+            fetch_history_fn=self.youtube_sync.fetch_watch_history_items,
+            on_play_item=self._on_play_from_youtube_history,
+            on_add_to_queue=self._on_add_youtube_history_to_queue,
+            on_open_settings=self.gui.open_settings_dialog,
+            executor=self.executor,
+        )
+
+    def _on_play_from_youtube_history(self, item: Any, from_start: bool = False) -> None:
+        """Play a video selected from YouTubeHistoryDialog using the &t= Polling State Machine."""
+        if not item or not getattr(item, "url", None):
+            return
+
+        base_url = str(item.url)
+        vid = getattr(item, "video_id", None)
+        title = getattr(item, "title", None)
+        target_url = base_url
+
+        if from_start or getattr(item, "is_completed", False):
+            ts_url = build_youtube_timestamp_url(base_url, 0, video_id=vid)
+            target_url = ts_url or base_url
+        else:
+            resume_sec = getattr(item, "resume_sec", None)
+            is_exact = bool(getattr(item, "is_exact_resume", False))
+            if is_exact and resume_sec is not None and resume_sec >= 5.0:
+                ts_url = build_youtube_timestamp_url(base_url, int(resume_sec * 1000), video_id=vid)
+                target_url = ts_url or base_url
+            elif not is_exact and resume_sec is not None and resume_sec >= 15.0:
+                # Prefer exact local SQLite position if we already watched it in-app
+                local_pos_ms = None
+                try:
+                    local_pos_ms = self.history.get_last_position(base_url)
+                except Exception:
+                    local_pos_ms = None
+                if not local_pos_ms or local_pos_ms < 5000:
+                    ts_url = build_youtube_timestamp_url(base_url, int(resume_sec * 1000), video_id=vid)
+                    target_url = ts_url or base_url
+
+        self.gui.url_entry.delete(0, tk.END)
+        self.gui.url_entry.insert(0, target_url)
+        self.handle_play_request(target_url, title=title)
+
+    def _on_add_youtube_history_to_queue(self, items: list) -> None:
+        """Add one or more YouTubeHistoryItem entries to the playback queue."""
+        if not items:
+            return
+        queue_items = [
+            QueueItem(
+                source_url=it.url,
+                content_id=it.video_id,
+                source_name="YouTube",
+                title=it.title or it.url,
+                duration_ms=int(it.duration_sec * 1000) if (it.duration_sec and it.duration_sec > 0) else None,
+                description=it.channel or None,
+                privacy_only=self.persistence_policy.is_enabled(),
+            )
+            for it in items
+            if getattr(it, "url", None)
+        ]
+        if not queue_items:
+            return
+        try:
+            self.queue.add_many(queue_items)
+        except (OverflowError, ValueError) as exc:
+            self.gui.show_error(str(exc))
+            if hasattr(self.gui, "refresh_queue"):
+                self.gui.refresh_queue(self.queue.snapshot())
+            self._save_queue_if_persisted()
+            return
+        if hasattr(self.gui, "refresh_queue"):
+            self.gui.refresh_queue(self.queue.snapshot())
+        self._save_queue_if_persisted()
+        self.gui.set_status(f"Đã thêm {len(queue_items)} video từ Lịch sử YouTube vào hàng đợi.")
 
     def handle_download_request(self, audio_only: Optional[bool] = None) -> None:
         """Handle video download request via VideoDownloader or cancel active download."""
@@ -1818,6 +2136,63 @@ class Application:
         if hasattr(self.gui, "apply_theme"):
             self.gui.apply_theme()
 
+        # Refresh YouTube Watch Sync cache without touching VLC instance (No-Op Guard §1.6.1)
+        if hasattr(self, "youtube_sync") and self.youtube_sync:
+            self.youtube_sync.invalidate_cache()
+            if not self.youtube_sync.is_enabled():
+                self.youtube_sync.clear_session()
+
+    def _trigger_youtube_sync_startup_drain(self) -> None:
+        """One-shot startup callback to flush pending YouTube watch checkpoints."""
+        self._yt_sync_drain_timer_id = None
+        if not self._is_shutting_down and hasattr(self, "youtube_sync") and self.youtube_sync:
+            self.youtube_sync.drain_pending_async(exclude_active=True)
+
+    def handle_copy_url_at_current_time(self) -> None:
+        """Copy current video URL with &t=<seconds>s timestamp to clipboard."""
+        url = self._original_url or (self.gui.url_entry.get().strip() if hasattr(self.gui, "url_entry") else "")
+        if not url:
+            self.gui.show_osd_message("⚠️ Chưa có liên kết video đang phát")
+            return
+        pos_ms = self._get_effective_playback_position()
+        target_url = build_youtube_timestamp_url(url, pos_ms) or url
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(target_url)
+            self._last_detected_clipboard = target_url
+        except Exception as exc:
+            logger.warning("Không thể sao chép link vào clipboard: %s", exc)
+            return
+        if target_url != url:
+            self.gui.show_osd_message(f"🔗 Đã sao chép link tại mốc {format_timestamp(pos_ms)}")
+        else:
+            self.gui.show_osd_message("🔗 Đã sao chép liên kết video")
+
+    def handle_open_in_browser_at_current_time(self) -> None:
+        """Open current video URL at the active timestamp in the default web browser."""
+        url = self._original_url or (self.gui.url_entry.get().strip() if hasattr(self.gui, "url_entry") else "")
+        if not url:
+            self.gui.show_osd_message("⚠️ Chưa có liên kết video đang phát")
+            return
+        pos_ms = self._get_effective_playback_position()
+        target_url = build_youtube_timestamp_url(url, pos_ms) or url
+        parsed_target = urllib.parse.urlsplit(target_url)
+        if (
+            parsed_target.scheme not in ("http", "https")
+            or not parsed_target.netloc
+            or any(ch in target_url for ch in ("\r", "\n", "\x00"))
+        ):
+            self.gui.show_osd_message("⚠️ Chỉ hỗ trợ mở liên kết web hợp lệ (http/https)")
+            return
+        if self.player and self.player.state == "playing":
+            self.handle_pause_toggle()
+        try:
+            import webbrowser
+            webbrowser.open(target_url)
+            self.gui.show_osd_message(f"🌐 Đã mở trình duyệt tại mốc {format_timestamp(pos_ms)}")
+        except Exception as exc:
+            logger.warning("Không thể mở trình duyệt: %s", exc)
+
     def handle_load_subtitle(self, subtitle_path: str) -> None:
         """Attach external subtitle file dynamically to player."""
         if self.player:
@@ -1838,6 +2213,13 @@ class Application:
             return
 
         effective_pos = self._get_effective_playback_position()
+        effective_dur = self._get_effective_playback_duration()
+        if hasattr(self, "youtube_sync") and self.youtube_sync:
+            self.youtube_sync.sync_on_error_or_freeze(
+                effective_pos,
+                effective_dur,
+                is_network_error=True,
+            )
         if effective_pos > 3000:
             self._session_resume_pos_ms = effective_pos
 
@@ -1894,6 +2276,9 @@ class Application:
             )
             # Polling Resume Seek thay vì timer mù 600ms (Tuân thủ Nguyên tắc 2)
             self.root.after(100, lambda: self._perform_resume_seek(self._original_url or "", resume_pos))
+            # Mạng đã hồi phục -> đẩy bù các checkpoint YouTube chờ đồng bộ (trừ video đang phát)
+            if hasattr(self, "youtube_sync") and self.youtube_sync:
+                self.youtube_sync.drain_pending_async(exclude_active=True)
         except Exception as exc:
             logger.warning("Thử kết nối lại luồng phát thất bại: %s", exc)
             if self._re_resolve_attempts < self._max_re_resolve_attempts:
@@ -1946,11 +2331,15 @@ class Application:
         # Check full video loop
         if self._is_loop_enabled and self._current_stream_url and self.player:
             logger.info("Phát hiện video kết thúc, tự động phát lặp lại (Loop Playback)")
+            if hasattr(self, "youtube_sync") and self.youtube_sync:
+                self.youtube_sync.on_loop_restart(effective_dur)
             self.gui.show_osd_message("🔁 Tự động phát lặp lại")
             self.player.play(self._current_stream_url)
             return
 
         # Natural end of video
+        if hasattr(self, "youtube_sync") and self.youtube_sync:
+            self.youtube_sync.finish_video(effective_pos, effective_dur, natural_end=True)
         next_item = self.queue_controller.on_natural_end(
             self._active_queue_item,
             loop_video=False,
@@ -2039,7 +2428,7 @@ class Application:
                     pass
         except Exception:
             pass
-        for tid_name in ("_ui_timer_id", "_maint_timer_id", "_clip_timer_id", "_seek_cleanup_timer_id", "_network_retry_timer_id"):
+        for tid_name in ("_ui_timer_id", "_maint_timer_id", "_clip_timer_id", "_seek_cleanup_timer_id", "_network_retry_timer_id", "_yt_sync_drain_timer_id"):
             tid = getattr(self, tid_name, None)
             if tid is not None:
                 try:
@@ -2058,6 +2447,10 @@ class Application:
         except Exception:
             pass
 
+        # Snapshot final playback position BEFORE stopping VLC
+        exit_pos = self._get_effective_playback_position()
+        exit_dur = self._get_effective_playback_duration()
+
         # 4. Immediately mute audio and detach VLC MediaPlayer from Win32 HWND.
         # Prevents Direct3D 11 compositing swapchain collision when Tkinter frame is destroyed.
         if self.player:
@@ -2069,8 +2462,13 @@ class Application:
             except Exception:
                 pass
 
-        # 5. Persist playback position, PiP bounds, last URL, and audio settings
+        # 5. Persist playback position, YouTube sync checkpoint/flush, PiP bounds, last URL, and audio settings
         self._save_current_position()
+        if hasattr(self, "youtube_sync") and self.youtube_sync:
+            try:
+                self.youtube_sync.flush_on_exit(exit_pos, exit_dur)
+            except Exception:
+                pass
 
         # Save last PiP dimensions if closed during PiP mode
         if getattr(self.gui, "_is_pip", False):
